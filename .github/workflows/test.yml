@@ -4,23 +4,40 @@ on:
     branches:
       - master
   pull_request:
+  workflow_dispatch:
+  # the publish workflow runs the full matrix before it stages a release
+  workflow_call:
+permissions:
+  contents: read
 jobs:
   test:
+    name: ${{ matrix.os }}, Node ${{ matrix.node }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        node-version: [14.x, 16.x, 18.x]
-    env:
-      NODE_ENV: test
-      DEBUG: '*'
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [22, 24, 26]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v2
-      - name: Setup Node
-        uses: actions/setup-node@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: ${{ matrix.node-version }}
+          persist-credentials: false
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: yarn
+      # the ffmpeg end-to-end tests skip themselves, with a notice, if ffmpeg is missing
+      - name: Install ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - name: Install ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg -y
       - name: Install
         run: yarn install --frozen-lockfile
       - name: Build

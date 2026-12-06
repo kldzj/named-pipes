@@ -1,30 +1,224 @@
-name: CD
+name: Publish
+# Releasing: push a version tag. The full test matrix runs, the package is built and staged on npm, and a draft GitHub
+# release is created. Nothing goes live until you approve the staged package with 2FA.
+#
+# Once, on npmjs.com, right before the first release tag (a new trusted publisher expires unless used within 2 days):
+#   - in the package's settings, add a trusted publisher: GitHub Actions, this repository, the workflow `publish.yml`,
+#     allowed to run `npm stage publish` only (leave `npm publish` and `npm dist-tag` unticked);
+#   - under Publishing access, choose "Require two-factor authentication and disallow tokens";
+#   - delete this repository's NPM_TOKEN secret, and revoke that token if nothing else uses it.
+#
+# Each release:
+#   1. Set the version and commit it to master:
+#      - a prerelease, published under the `next` dist-tag:
+#        `yarn version --new-version 3.1.0-rc.0 --no-git-tag-version`; the newest CHANGELOG heading must name 3.1.0
+#        (`## 3.1.0 — unreleased` is fine);
+#      - a release, published under `latest`: the same with `3.1.0`, and the newest CHANGELOG heading must be
+#        `## 3.1.0 — YYYY-MM-DD`. A release always becomes `latest`, so this is not for fixes to an older major line.
+#   2. Tag that commit and push it with the tag, one tag per push:
+#      `git tag v3.1.0-rc.0 && git push --atomic origin master v3.1.0-rc.0`.
+#   3. Under Staged Packages on npmjs.com (or `npm stage list`), check that the staged package's SHASUM matches the one
+#      in the run's summary, and approve it there or with `npm stage approve <id>` once npm has validated it. Then
+#      publish the draft release on GitHub.
+# A version can be staged only once: after a failure, use "Re-run failed jobs", not "Re-run all jobs". To redo a
+# version, reject it (`npm stage reject <id>`), delete the draft release and the tag, fix, and tag again.
 on:
-  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+permissions: {}
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
 jobs:
-  publish:
-    strategy:
-      fail-fast: true
-      matrix:
-        registries:
-          - url: https://registry.npmjs.org
-            env: NPM_TOKEN
-          - url: https://npm.pkg.github.com
-            env: GITHUB_TOKEN
-    env:
-      NODE_ENV: test
-      DEBUG: '*'
+  test:
+    uses: ./.github/workflows/test.yml
+    permissions:
+      contents: read
+  # Builds and packs without any credentials. The later jobs check that they use exactly this tarball and these notes.
+  build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      dist-tag: ${{ steps.release.outputs.dist-tag }}
+      prerelease: ${{ steps.release.outputs.prerelease }}
+      tarball: ${{ steps.pack.outputs.tarball }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+      notes-sha256: ${{ steps.pack.outputs.notes-sha256 }}
     steps:
-      - uses: actions/checkout@v2
-      - name: Setup Node
-        uses: actions/setup-node@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 16.x
-          registry-url: ${{ matrix.registries.url }}
+          persist-credentials: false
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false # no dependency cache for a build that ships
+      - name: Check the tag and the CHANGELOG
+        id: release
+        run: |
+          mkdir -p "$RUNNER_TEMP/release"
+          node <<'EOF'
+          const fs = require('node:fs');
+          const fail = (message) => {
+            console.log(`::error::${message}`);
+            process.exit(1);
+          };
+          const { version } = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const tag = process.env.GITHUB_REF_NAME;
+          if (tag !== `v${version}`) fail(`The tag ${tag} does not match the version in package.json (${version}).`);
+          const prerelease = version.includes('-');
+          const base = version.split('-')[0];
+          const [, newest] = fs.readFileSync('CHANGELOG.md', 'utf8').split(/^## /m);
+          if (newest === undefined) fail('CHANGELOG.md has no "## <version>" section.');
+          const [heading, ...body] = newest.split('\n');
+          const title = heading.trim();
+          if (prerelease) {
+            if (title !== base && !title.startsWith(`${base} `)) {
+              fail(`The newest CHANGELOG heading is "## ${title}"; for ${version} it must name ${base}.`);
+            }
+          } else {
+            const date = title.slice(`${version} — `.length);
+            if (!title.startsWith(`${version} — `) || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+              fail(`The newest CHANGELOG heading is "## ${title}"; it must be "## ${version} — YYYY-MM-DD".`);
+            }
+          }
+          // GitHub shows every newline in a release body as a line break, so rejoin the CHANGELOG's wrapped lines.
+          const startsBlock = /^\s*([-*+] |\d+[.)] |#|>|\||```)/;
+          const standsAlone = /^\s*(#|\||```)/;
+          const lines = [];
+          let fenced = false;
+          for (const line of body.join('\n').trim().split('\n')) {
+            const previous = lines.at(-1);
+            if (!fenced && line.trim() && previous?.trim() && !startsBlock.test(line) && !standsAlone.test(previous)) {
+              lines[lines.length - 1] = `${previous.trimEnd()} ${line.trim()}`;
+            } else {
+              lines.push(line);
+            }
+            if (line.trimStart().startsWith('```')) fenced = !fenced;
+          }
+          const notes = lines.join('\n').trim();
+          if (notes === '') fail(`The CHANGELOG section "## ${title}" is empty.`);
+          fs.writeFileSync(`${process.env.RUNNER_TEMP}/release/notes.md`, `${notes}\n`);
+          const outputs = `dist-tag=${prerelease ? 'next' : 'latest'}\nprerelease=${prerelease}\n`;
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, outputs);
+          EOF
       - name: Install
-        run: yarn install --frozen-lockfile
-      - name: Publish
-        run: yarn publish --access=public
+        run: yarn install --frozen-lockfile --ignore-scripts # no dependency needs its install scripts
+      - name: Build
+        run: yarn build
+      - name: Pack
+        id: pack
+        run: |
+          mkdir -p "$RUNNER_TEMP/release"
+          npm pack --ignore-scripts --json --pack-destination "$RUNNER_TEMP/release" > "$RUNNER_TEMP/pack.json"
+          tarball=$(node -p "require(process.env.RUNNER_TEMP + '/pack.json')[0].filename")
+          sha256=$(sha256sum "$RUNNER_TEMP/release/$tarball" | cut -d ' ' -f 1)
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          echo "notes-sha256=$(sha256sum "$RUNNER_TEMP/release/notes.md" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          node <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          const [pack] = JSON.parse(require('node:fs').readFileSync(`${process.env.RUNNER_TEMP}/pack.json`, 'utf8'));
+          console.log(`### ${pack.id}, built to be staged\n`);
+          console.log(`- File: ${pack.filename}, ${pack.entryCount} files`);
+          console.log(`- SHASUM: \`${pack.shasum}\``);
+          console.log(`- Integrity: \`${pack.integrity}\``);
+          EOF
+      - name: Check that the packed package loads
+        run: |
+          mkdir "$RUNNER_TEMP/smoke"
+          cd "$RUNNER_TEMP/smoke"
+          npm init -y > /dev/null
+          npm install --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP/release/$TARBALL"
+          node -e "if (typeof require('@kldzj/named-pipes').createNamedPipe !== 'function') process.exit(1)"
+          node --input-type=module -e "
+            import { createNamedPipe } from '@kldzj/named-pipes';
+            if (typeof createNamedPipe !== 'function') process.exit(1);"
         env:
-          NODE_AUTH_TOKEN: ${{ secrets[matrix.registries.env] }}
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+  # Runs no project or dependency code: it only hands the build job's tarball to npm.
+  stage:
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write # npm trusted publishing (OIDC), which also gives the package its provenance
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      # No registry-url: npmjs.org is the default, and the login comes from OIDC, not from an .npmrc.
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check the tarball and npm
+        run: |
+          echo "$SHA256  release/$TARBALL" | sha256sum --check --strict
+          npm_version=$(npm --version)
+          node -e 'const [major, minor] = process.argv[1].split(".").map(Number);
+                   process.exit(major > 11 || (major === 11 && minor >= 15) ? 0 : 1)' "$npm_version" || {
+            echo "::error::npm $npm_version cannot stage a publish: 11.15.0 or later is needed."
+            exit 1
+          }
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+      - name: Stage on npm
+        run: |
+          # `./` matters: npm would read `release/<file>` as a GitHub repository.
+          status=0
+          npm stage publish "./release/$TARBALL" --ignore-scripts --access public --tag "$DIST_TAG" 2>&1 |
+            tee "$RUNNER_TEMP/stage.log" || status=$?
+          {
+            if [ "$status" = 0 ]; then
+              echo "### Staged on npm under \`$DIST_TAG\`"
+              echo
+              echo "Check its SHASUM against the build job's, then approve it under Staged Packages on npmjs.com."
+            else
+              echo "### Staging on npm failed"
+            fi
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/stage.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          DIST_TAG: ${{ needs.build.outputs.dist-tag }}
+  # A separate job, so that re-running it after a failure does not stage again.
+  release:
+    needs: [build, stage]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # the draft GitHub release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Draft the GitHub release
+        run: |
+          echo "$NOTES_SHA256  release/notes.md" | sha256sum --check --strict
+          args=(--draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file release/notes.md)
+          if [ "$PRERELEASE" = true ]; then args+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" "${args[@]}"
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          NOTES_SHA256: ${{ needs.build.outputs.notes-sha256 }}
