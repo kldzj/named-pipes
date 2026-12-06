@@ -1,36 +1,35 @@
-import { tmpdir } from 'os';
-import { randomBytes } from 'crypto';
-import { join, resolve, sep } from 'path';
-import { NamedPipe } from '.';
+import { randomBytes } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { NamedPipe, windowsPipeName } from './pipe';
+import { invalid } from './validate';
 
-function _createUnixPipe(path: string, mode?: number): NamedPipe {
-  return new NamedPipe(path, mode);
-}
-
-function _createWindowsPipe(name: string): NamedPipe {
-  return new NamedPipe(`\\\\.\\pipe\\${name.replace(/:/g, '')}`);
+/** Unix: a bare name (no `/`) becomes `<tmpdir>/pipe-<name>`; any other name is resolved against the working directory. */
+function unixPipePath(name: string): string {
+  return resolve(name.includes('/') ? name : join(tmpdir(), `pipe-${name}`));
 }
 
 /**
- *
- * @param name Name of the pipe, if omitted a random name will be generated
- * @param mode The mode of the pipe, if omitted the pipe will be created as a writable pipe. Will be ignored on Windows
- * @returns A NamedPipe instance
+ * Windows: a name that already starts with `\\.\pipe\` or `\\?\pipe\` (in any case) is kept as it is; any other name
+ * becomes `\\.\pipe\<name>` with every `:` removed (as in v2, so a drive path such as `C:\x` makes a valid name).
  */
-export function createNamedPipe(name?: string, mode?: number) {
-  if (!name) {
-    name = randomBytes(8).toString('hex');
-  }
-
-  if (process.platform === 'win32') {
-    return _createWindowsPipe(name);
-  }
-
-  if (!name.includes(sep)) {
-    name = join(tmpdir(), `pipe-${name}`);
-  }
-
-  return _createUnixPipe(resolve(process.cwd(), name), mode);
+export function windowsPipePath(name: string): string {
+  return windowsPipeName(name) === undefined ? `\\\\.\\pipe\\${name.replace(/:/g, '')}` : name;
 }
 
-export const internal = { _createUnixPipe, _createWindowsPipe };
+/**
+ * A `NamedPipe` for `name`; creates nothing yet (its sender does, on `connect()`).
+ *
+ * - No name (or `''`): a random one (16 hex digits).
+ * - Unix: a name without `/` goes into the temp directory as `pipe-<name>`; a path is resolved against the working
+ *   directory.
+ * - Windows: `\\.\pipe\<name>` (with `:` removed), unless the name already starts with `\\.\pipe\` or `\\?\pipe\`.
+ *
+ * @param mode Permission bits for a FIFO or Unix socket an endpoint creates (default `0o600`).
+ * @throws TypeError for a name that is not a string or contains a NUL byte, or an invalid mode.
+ */
+export function createNamedPipe(name?: string, mode?: number): NamedPipe {
+  if (name !== undefined && name !== null && typeof name !== 'string') throw invalid('The name', 'a string', name);
+  const chosen = name || randomBytes(8).toString('hex');
+  return new NamedPipe(process.platform === 'win32' ? windowsPipePath(chosen) : unixPipePath(chosen), mode);
+}

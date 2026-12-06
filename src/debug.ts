@@ -1,7 +1,3 @@
-import Debug from 'debug';
+import { debuglog } from 'node:util';
 
-export function getDebugLogger(name: string) {
-  return Debug(`named-pipe:${name}`);
-}
-
-export type Debugger = Debug.Debugger;
+export const debug: (fmt: string, ...args: unknown[]) => void = debuglog('named-pipes');

@@ -1,18 +1,33 @@
 {
   "name": "@kldzj/named-pipes",
-  "description": "Create and write to or read from named pipes. It works on both Windows and Unix.",
+  "description": "Stream data between Node.js and ffmpeg or any other process through named pipes, as standard Node streams: FIFOs on Linux and macOS, named pipes on Windows.",
   "keywords": [
     "named-pipe",
-    "socket",
     "fifo",
+    "mkfifo",
     "pipe",
+    "stream",
+    "ffmpeg",
+    "socket",
     "ipc"
   ],
-  "version": "2.0.6",
+  "version": "3.0.0",
   "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
   "files": [
-    "dist/**/*"
+    "dist",
+    "CHANGELOG.md"
   ],
+  "engines": {
+    "node": ">=22"
+  },
   "license": "MIT",
   "author": {
     "name": "Nikolai Kolodziej",
@@ -20,27 +35,19 @@
     "url": "https://github.com/kldzj"
   },
   "homepage": "https://github.com/kldzj/named-pipes",
-  "repository": "https://github.com/kldzj/named-pipes",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kldzj/named-pipes.git"
+  },
   "bugs": "https://github.com/kldzj/named-pipes/issues",
   "scripts": {
-    "test": "jest",
-    "build": "tsc",
-    "prebuild": "rimraf dist",
+    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json",
+    "pretest": "node -e \"require('fs').rmSync('build',{recursive:true,force:true})\" && tsc -p tsconfig.test.json",
+    "test": "node --test --enable-source-maps --test-concurrency=4 --test-timeout=30000 \"build/test/**/*.test.js\"",
     "prepublishOnly": "yarn build && yarn test"
   },
   "devDependencies": {
-    "@types/debug": "^4.1.7",
-    "@types/jest": "^27.4.1",
-    "@types/node": "^16",
-    "jest": "^27.5.1",
-    "rimraf": "^3.0.2",
-    "ts-jest": "^27.1.3",
-    "ts-node": "^10.7.0",
-    "typescript": "^4.6.2"
-  },
-  "dependencies": {
-    "@kldzj/which": "^1.0.0",
-    "debug": "^4.3.3",
-    "tiny-typed-emitter": "^2.1.0"
+    "@types/node": "^22.20.7",
+    "typescript": "^7.0.2"
   }
 }
