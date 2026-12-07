@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
 import * as net from 'node:net';
-import { assertNoLeaks, isWindows, runNode, snapshot } from './helpers';
+import { assertNoLeaks, isWindows, runNode, snapshot, waitFor, withTimeout } from './helpers';
 
 test('runNode merges env into process.env', async () => {
   const r = await runNode('console.log(!!process.env.PATH, process.env.NP_X)', { env: { NP_X: 'added' } });
@@ -10,14 +10,31 @@ test('runNode merges env into process.env', async () => {
 });
 
 test('runNode timeout kills the whole process tree', async () => {
-  const started = Date.now();
-  const r = await runNode(
-    `require('child_process').spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'inherit' });
-     setInterval(() => {}, 1000);`,
-    { timeout: 500 },
+  // The grandchild shares the child's stdout and stderr: left running, it would keep them open, and runNode would
+  // never resolve.
+  const r = await withTimeout(
+    runNode(
+      `const g = require('child_process').spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'inherit' });
+       console.log(g.pid);
+       setInterval(() => {}, 1000);`,
+      { timeout: 2000 },
+    ),
+    15_000,
+    'runNode, with a grandchild holding its stdio',
   );
   assert.equal(r.timedOut, true);
-  assert.ok(Date.now() - started < 2000, 'resolved promptly (grandchild did not hold stdio open)');
+  const grandchild = Number(r.stdout.trim());
+  assert.ok(Number.isInteger(grandchild) && grandchild > 0, `the grandchild's pid: ${r.stdout}`);
+  const running = (): boolean => {
+    try {
+      process.kill(grandchild, 0);
+      return true;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === 'EPERM';
+    }
+  };
+  // gone, and reaped by whoever inherited it
+  await waitFor('the grandchild to be gone', () => !running(), 5000);
 });
 
 // killTree runs inside runNode's timer, where a throw would be an uncaught exception that fails whichever test
