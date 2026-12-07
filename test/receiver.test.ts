@@ -12,6 +12,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import type { EndpointOptions } from '../src/endpoint';
 import type { NamedPipeError } from '../src/errors';
 import { mkfifo } from '../src/mkfifo';
+import { lingered } from '../src/cleanup';
 import { NamedPipe } from '../src/pipe';
 import { Receiver } from '../src/receiver';
 import { Sender } from '../src/sender';
@@ -30,7 +31,9 @@ import {
   isWindows,
   noFifos,
   onDisk,
+  fdBaseline,
   openFds,
+  PIN_FDS,
   pipeFor,
   runNode,
   shell,
@@ -353,12 +356,14 @@ for (const kind of ['fifo', 'socket'] as const) {
     });
 
     test(
-      "fifo: a writer that opens and closes without writing → an empty stream with 'open' then 'end' (no eofGuard); with eofGuard it is not seen",
+      "fifo: a writer that opens and closes without writing → an empty stream with 'open' then 'end' (no eofGuard); with eofGuard, or on macOS, it is not seen",
       { skip: kind !== 'fifo' && "FIFOs only: the eofGuard is a FIFO receiver's" },
       async (t) => {
         for (const env of ['0', '1', undefined]) {
           const guard = env === '1' || (env === undefined && process.platform !== 'linux');
           const label = `NAMED_PIPES_EOF_GUARD=${env ?? '(unset)'}, eofGuard ${guard ? 'on' : 'off'}`;
+          // macOS: before the first byte, a writer that left looks like no writer yet, guard or not
+          const seen = !guard && process.platform !== 'darwin';
           const pipe = pipeFor(t, kind);
           const r = withEofGuardEnv(env, () => receiver(t, kind, pipe, { create: true }));
           const events: string[] = [];
@@ -368,7 +373,7 @@ for (const kind of ['fifo', 'socket'] as const) {
           const closed = closeOf(r);
           await withTimeout(r.connect(), SLOW, `${label}: connect`);
           fs.closeSync(fs.openSync(pipe.path, O_WRONLY | O_NONBLOCK));
-          if (guard) {
+          if (!seen) {
             await sleep(300);
             assert.deepEqual(events, [] as string[], `${label}: the writer is not seen`);
             assert.equal(r.state, 'waiting', label);
@@ -419,7 +424,7 @@ for (const kind of ['fifo', 'socket'] as const) {
       async (t) => {
         const dir = tmpDir(t);
         const before = await snapshot();
-        const fdsBefore = openFds();
+        const fdsBefore = await fdBaseline();
         const errors: unknown[] = [];
         // hosting: it creates the FIFO read-only (0o400), so the guard's write open fails
         const hosted = new NamedPipe(path.join(dir, 'hosted'), 0o400);
@@ -441,6 +446,8 @@ for (const kind of ['fifo', 'socket'] as const) {
         await withTimeout(closeOf(plain), SLOW, "'close'");
         await turns();
         assert.deepEqual(errors, []);
+        // the hosted FIFO was removed before any writer came: its read end stays open a moment, for one on its way
+        await lingered();
         if (fdsBefore !== undefined) assert.equal(openFds(), fdsBefore, 'no fd left open');
         await fsIdle();
         await assertNoLeaks(before);
@@ -467,9 +474,11 @@ for (const kind of ['fifo', 'socket'] as const) {
           const label = `NAMED_PIPES_EOF_GUARD=${env === undefined ? '(unset)' : JSON.stringify(env)}`;
           const pipe = pipeFor(t, kind);
           const r = withEofGuardEnv(env, () => receiver(t, kind, pipe, { create: true }));
-          const fds0 = openFds() ?? 0;
+          const fds0 = (await fdBaseline()) ?? 0;
           await withTimeout(r.connect(), SLOW, `${label}: connect`);
-          assert.equal((openFds() ?? 0) - fds0, guard ? 2 : 1, `${label}: ${guard ? 'read end + guard' : 'read end only'}`);
+          // plus the pin on the FIFO the receiver created
+          const ends = guard ? 2 : 1;
+          assert.equal((openFds() ?? 0) - fds0, ends + PIN_FDS, `${label}: ${guard ? 'read end + guard' : 'read end only'}`);
           const closed = closeOf(r);
           r.destroy();
           await withTimeout(closed, SLOW, `${label}: 'close'`);

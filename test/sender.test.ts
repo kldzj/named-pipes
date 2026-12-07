@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import * as fs from 'node:fs';
 import * as net from 'node:net';
 import * as path from 'node:path';
-import { Readable, finished } from 'node:stream';
+import { type Duplex, Readable, finished } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { EndpointOptions } from '../src/endpoint';
@@ -14,6 +14,7 @@ import type { NamedPipeError } from '../src/errors';
 import { mkfifo } from '../src/mkfifo';
 import { NamedPipe } from '../src/pipe';
 import { Sender } from '../src/sender';
+import { ProbingFifoReader } from '../src/transport/fifo-probing';
 import { SocketTransport } from '../src/transport/socket';
 import {
   KiB,
@@ -58,19 +59,24 @@ function sender(t: TestContext, kind: Kind, pipe: NamedPipe, opts: EndpointOptio
  * Attaches a raw reader (the role ffmpeg plays): a non-blocking FIFO read end wrapped in a net.Socket, or a client
  * connection to the socket host. Not flowing: data waits in it (and then in the kernel) until the test reads.
  * Its errors are ignored here; tests that care see them as missing data. Destroyed when the test ends.
+ * On macOS the FIFO read end is the library's ProbingFifoReader: there a bare net.Socket never sees the end-of-stream.
  */
-async function reader(t: TestContext, kind: Kind, p: string): Promise<net.Socket> {
-  let sock: net.Socket;
+async function reader(t: TestContext, kind: Kind, p: string): Promise<Duplex> {
+  let sock: Duplex;
   if (kind === 'fifo') {
     const fd = await new Promise<number>((resolve, reject) =>
       fs.open(p, O_RDONLY | O_NONBLOCK, (err, fd) => (err ? reject(err) : resolve(fd))),
     );
-    sock = new net.Socket({ fd, readable: true, writable: false });
+    sock =
+      process.platform === 'darwin'
+        ? new ProbingFifoReader(fd, p)
+        : new net.Socket({ fd, readable: true, writable: false });
     sock.on('error', () => {});
   } else {
-    sock = net.connect({ path: p });
-    sock.on('error', () => {});
-    await withTimeout(once(sock, 'connect'), SLOW, `connect to ${p}`);
+    const client = net.connect({ path: p });
+    client.on('error', () => {});
+    await withTimeout(once(client, 'connect'), SLOW, `connect to ${p}`);
+    sock = client;
   }
   t.after(() => sock.destroy());
   return sock;
@@ -84,7 +90,7 @@ async function reader(t: TestContext, kind: Kind, p: string): Promise<net.Socket
  * which `for await` does (nodejs/node#58135, libuv#4738; fixed in libuv 1.52, Node 24.16). The raw reader stands in
  * for another process, but it shares this one with the sender under test, so it would freeze both.
  */
-function received(r: net.Socket): Promise<Buffer> {
+function received(r: Duplex): Promise<Buffer> {
   const got = new Promise<Buffer>((resolve, reject) => {
     const chunks: Buffer[] = [];
     r.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -107,7 +113,7 @@ async function leaves(p: string): Promise<void> {
 }
 
 /** A raw reader that shuts down its own sending side at once and keeps reading. */
-async function halfClosed(t: TestContext, kind: Kind, p: string): Promise<net.Socket> {
+async function halfClosed(t: TestContext, kind: Kind, p: string): Promise<Duplex> {
   const r = await reader(t, kind, p);
   r.end();
   await withTimeout(once(r, 'finish'), SLOW, 'the half-close');
@@ -115,7 +121,7 @@ async function halfClosed(t: TestContext, kind: Kind, p: string): Promise<net.So
 }
 
 /** Counts what `r` receives from now on (it flows); errors ignored. */
-function bytesOf(r: net.Socket): () => number {
+function bytesOf(r: Duplex): () => number {
   let n = 0;
   r.on('data', (chunk: Buffer) => (n += chunk.length));
   return () => n;
@@ -126,7 +132,7 @@ function bytesOf(r: net.Socket): () => number {
  * a whole write: a socket host sends the first byte of its first write on its own, then the rest, and on
  * Windows the reader gets them as two chunks.
  */
-function receivedBytes(r: net.Socket, n: number): Promise<void> {
+function receivedBytes(r: Duplex, n: number): Promise<void> {
   return new Promise((resolve) => {
     let got = 0;
     const onData = (chunk: Buffer) => {
@@ -532,7 +538,7 @@ for (const kind of ['fifo', 'socket'] as const) {
       await withTimeout(s.connect(), SLOW, 'connect');
       const r = await reader(t, kind, pipe.path);
       // far more than the socket buffers hold: this completes only if the sender keeps reading
-      await withTimeout(new Promise<void>((resolve, reject) => r.write(Buffer.alloc(4 * MiB), (err) => (err ? reject(err) : resolve()))), SLOW, "the reader's write");
+      await withTimeout(new Promise<void>((resolve, reject) => r.write(Buffer.alloc(4 * MiB), (err?: Error | null) => (err ? reject(err) : resolve()))), SLOW, "the reader's write");
       let got = '';
       const done = new Promise<void>((resolve) => {
         r.on('data', (chunk: Buffer) => (got += chunk.toString()));
@@ -677,7 +683,7 @@ for (const kind of ['fifo', 'socket'] as const) {
         };
         let ended: { err: unknown } | undefined;
         let connecting: Promise<unknown> | undefined;
-        let raw: net.Socket | undefined;
+        let raw: Duplex | undefined;
 
         switch (phase) {
           case 'idle':
@@ -1080,7 +1086,7 @@ for (const kind of ['fifo', 'socket'] as const) {
           s.on('open', () => (opened = true));
           const closed = closeOf(s);
           await withTimeout(s.connect(), SLOW, 'connect');
-          let r: net.Socket;
+          let r: Duplex;
           if (order.startsWith('a probe')) {
             await leaves(pipe.path);
             await turns(4);
@@ -1286,7 +1292,7 @@ for (const kind of ['fifo', 'socket'] as const) {
         s.on('error', (err) => errors.push(err));
         const closed = closeOf(s);
         await withTimeout(s.connect(), SLOW, 'connect');
-        const lingering: net.Socket[] = [];
+        const lingering: Duplex[] = [];
         let closedByHost = 0;
         for (let i = 0; i < 50; i++) {
           const c = await reader(t, kind, pipe.path);

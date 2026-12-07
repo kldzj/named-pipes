@@ -7,6 +7,7 @@ import { own, releaseOwned, type OwnedFifo } from '../cleanup';
 import { debug } from '../debug';
 import { NamedPipeError, abortError, fromErrno } from '../errors';
 import { mkfifo } from '../mkfifo';
+import { ProbingFifoReader, ProbingFifoWriter } from './fifo-probing';
 import { changedPipe, currentUid, isTrustedUid, isUnsafePipe, parentDir, unsafePipe, type DirInfo } from './trust';
 import type { CreateMode, Direction, Transport, TransportOptions } from './types';
 
@@ -45,7 +46,8 @@ function closeFd(fd: number, path: string): void {
  * writer), a sender retries a write-only open while it fails ENXIO (no reader yet). Before every open the path is
  * lstat-checked (a FIFO, not one another user may have planted), so a non-FIFO is never opened. Every fd comes from
  * callback `fs.open` (never a FileHandle, whose GC close would double-close the fd), is checked again with `fstat`, and
- * is then owned by a `net.Socket` (a libuv pipe handle on epoll/kqueue: no threadpool, closes the fd exactly once).
+ * is then owned by a `net.Socket` (a libuv pipe handle on epoll/kqueue: no threadpool, closes the fd exactly once), on
+ * macOS one that also probes the fd for what kqueue does not report there (fifo-probing).
  */
 export class FifoTransport implements Transport {
   readonly retriesProbes = false;
@@ -55,11 +57,14 @@ export class FifoTransport implements Transport {
   readonly #direction: Direction;
   readonly #create: CreateMode;
   readonly #eofGuard: boolean;
+  readonly #probe: boolean;
   /** Aborted by release(); every operation listens to it together with the caller's signal. */
   readonly #released = new AbortController();
   #prepareCalled = false;
   #prepared = false;
   #peerRequested = false;
+  /** The peer has come (a sender's reader opened the FIFO, or commit(): the session began): none is on its way now. */
+  #peerArrived = false;
   /** The FIFO this transport created (host), until release() removes it. */
   #owned: OwnedFifo | undefined;
   /**
@@ -82,6 +87,8 @@ export class FifoTransport implements Transport {
     this.#create = opts.create;
     // Android runs the Linux kernel, whose FIFOs need no guard
     this.#eofGuard = opts.eofGuard ?? !(process.platform === 'linux' || process.platform === 'android');
+    // macOS's kqueue never reports the other end of a FIFO leaving (see fifo-probing)
+    this.#probe = opts.probeOtherEnd ?? process.platform === 'darwin';
   }
 
   prepare(signal: AbortSignal): Promise<void> {
@@ -132,7 +139,8 @@ export class FifoTransport implements Transport {
       // Decided before release(), which aborts `s` itself: once aborted, the rejection is ABORT_ERR whatever failed.
       const out = s.aborted ? abortError(s.reason) : err;
       debug('%s: prepare failed: %o', this.#path, out);
-      // A failed prepare() leaves nothing behind: close what it opened and remove the FIFO if it created one.
+      // A failed prepare() leaves nothing behind: close what it opened and remove the FIFO if it created one (whose
+      // ends stay open a moment, see releaseOwned).
       this.release();
       throw out;
     }
@@ -159,6 +167,7 @@ export class FifoTransport implements Transport {
   }
 
   commit(): void {
+    this.#peerArrived = true;
     if (this.#guardFd === undefined) return;
     closeFd(this.#guardFd, this.#path);
     this.#guardFd = undefined;
@@ -180,12 +189,13 @@ export class FifoTransport implements Transport {
   }
 
   #dropHeld(): void {
-    // The FIFO first, then the fds: while a read end is still open, a writer's open() cannot block, so none can
-    // be left waiting on a FIFO that is removed (releaseOwned also releases one that is already waiting).
+    // The FIFO first, then the fds: a writer's open() that reaches the FIFO while a read end is open does not block
+    // (releaseOwned releases one that is already waiting, and holds the ends a moment for one still on its way).
     // #owned is kept until releaseOwned() is done with it, for the next release() (the exit hook has it too)
     if (this.#owned !== undefined) {
       try {
-        if (releaseOwned(this.#owned)) {
+        // Until the peer has come, it may be opening the FIFO right now: its ends stay open a moment longer
+        if (releaseOwned(this.#owned, !this.#peerArrived)) {
           this.#owned = undefined;
           debug('%s: removed the FIFO it created', this.#path);
         }
@@ -297,7 +307,9 @@ export class FifoTransport implements Transport {
     }
     this.#readFd = undefined;
     // Synchronous from here to the caller's continuation: it attaches its listeners before the socket reads anything.
-    const reader = this.#wrap(fd, { readable: true, writable: false });
+    const reader = this.#probe
+      ? this.#wrapProbing(fd, 'read')
+      : this.#wrap(fd, { readable: true, writable: false });
     debug('%s: handing out the reader', this.#path);
     return reader;
   }
@@ -329,7 +341,8 @@ export class FifoTransport implements Transport {
         throw abortError(s.reason);
       }
       debug('%s: reader attached (attempt %d)', this.#path, attempt);
-      return this.#wrap(fd, { readable: false, writable: true });
+      this.#peerArrived = true;
+      return this.#probe ? this.#wrapProbing(fd, 'write') : this.#wrap(fd, { readable: false, writable: true });
     }
   }
 
@@ -369,6 +382,16 @@ export class FifoTransport implements Transport {
         reject(err instanceof NamedPipeError ? err : fromErrno(err, path));
       }
     });
+  }
+
+  /** Hands `fd` to a ProbingFifoReader or ProbingFifoWriter, which owns it from then on. If that fails, closes it. */
+  #wrapProbing(fd: number, end: 'read' | 'write'): Duplex {
+    try {
+      return end === 'read' ? new ProbingFifoReader(fd, this.#path) : new ProbingFifoWriter(fd);
+    } catch (err) {
+      closeFd(fd, this.#path);
+      throw fromErrno(err, this.#path);
+    }
   }
 
   /** Hands `fd` to a net.Socket, which owns and closes it from then on. If that fails, closes it here, once. */

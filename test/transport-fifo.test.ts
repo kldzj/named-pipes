@@ -11,8 +11,24 @@ import fsModule = require('node:fs');
 import { FifoTransport } from '../src/transport/fifo';
 import type { TransportOptions } from '../src/transport/types';
 import { mkfifo } from '../src/mkfifo';
+import { lingered } from '../src/cleanup';
 import { NamedPipeError } from '../src/errors';
-import { assertNoLeaks, dirWithMode, isWindows, mockRootOwned, mockUid, noFifos, openFds, runNode, snapshot, tmpDir, withTimeout } from './helpers';
+import {
+  assertNoLeaks,
+  dirWithMode,
+  isWindows,
+  mockRootOwned,
+  mockUid,
+  noFifos,
+  fdBaseline,
+  openFds,
+  PIN_FDS,
+  runNode,
+  snapshot,
+  tmpDir,
+  waitFor,
+  withTimeout,
+} from './helpers';
 
 const { O_RDONLY, O_WRONLY, O_NONBLOCK } = fs.constants;
 const isRoot = process.getuid?.() === 0;
@@ -235,7 +251,7 @@ describe('FifoTransport', { skip: noFifos }, () => {
   test('send nextPeer stops polling when aborted', async (t) => {
     const p = path.join(tmpDir(t), 'fifo');
     const before = await snapshot();
-    const fdsBefore = openFds();
+    const fdsBefore = await fdBaseline();
     const tr = make(t, { path: p });
     await tr.prepare(never());
     const ac = new AbortController();
@@ -249,11 +265,12 @@ describe('FifoTransport', { skip: noFifos }, () => {
       assert.equal((e as NamedPipeError).cause, reason);
       return true;
     });
-    assert.equal(openFds(), fdsBefore, 'no write fd left open');
+    // the FIFO it created stays pinned until release()
+    assert.equal(openFds(), fdsBefore === undefined ? undefined : fdsBefore + PIN_FDS, 'no write fd left open');
     // A reader arriving now must not be picked up: polling has stopped.
     const reader = rawReader(t, p);
     await sleep(150);
-    assert.equal(openFds(), (fdsBefore ?? 0) + 1, 'only the test reader is open');
+    assert.equal(openFds(), (fdsBefore ?? 0) + PIN_FDS + 1, 'only the test reader is open');
     reader.close();
     tr.release();
     assert.equal(fs.existsSync(p), false);
@@ -317,7 +334,7 @@ describe('FifoTransport', { skip: noFifos }, () => {
     for (const [what, swap, code, after] of cases) {
       fs.rmSync(p, { force: true });
       await mkfifo(p);
-      const fdsBefore = openFds();
+      const fdsBefore = await fdBaseline();
       const tr = make(t, { path: p, create: false });
       await tr.prepare(never());
       const pending = tr.nextPeer(never());
@@ -381,7 +398,7 @@ describe('FifoTransport', { skip: noFifos }, () => {
     for (const [what, swap, check] of cases) {
       fs.rmSync(p, { force: true });
       await mkfifo(p);
-      const fdsBefore = openFds();
+      const fdsBefore = await fdBaseline();
       const tr = make(t, { path: p, create: false });
       await tr.prepare(never());
       hook.before = swap;
@@ -460,7 +477,7 @@ describe('FifoTransport', { skip: noFifos }, () => {
     const me = process.getuid!();
     let uid = me;
     mockUid(t, () => uid);
-    const fdsBefore = openFds();
+    const fdsBefore = await fdBaseline();
     const tr = make(t, { path: p, direction: 'receive', create: false });
     hook.before = () => (uid = me + 1); // passes the pre-open check, then the fstat of the fd says another user
     await assert.rejects(tr.prepare(never()), isCode('ERR_UNSAFE_PIPE'));
@@ -536,7 +553,7 @@ describe('FifoTransport', { skip: noFifos }, () => {
     mockUid(t, () => me + 1); // another user's FIFO in a root-controlled directory: passes the pre-open check
     const hook = hookOpen(t);
     hook.after = () => fs.renameSync(replacement, p); // the path names a different FIFO by the time of the re-check
-    const fdsBefore = openFds();
+    const fdsBefore = await fdBaseline();
     const tr = make(t, { path: p, direction: 'receive', create: false });
     await assert.rejects(tr.prepare(never()), (e: unknown) => {
       isCode('ERR_UNSAFE_PIPE')(e);
@@ -556,7 +573,7 @@ describe('FifoTransport', { skip: noFifos }, () => {
     mockUid(t, () => me + 1);
     const hook = hookOpen(t);
     hook.after = () => fs.chmodSync(real, 0o777); // anyone may write to it from now on
-    const fdsBefore = openFds();
+    const fdsBefore = await fdBaseline();
     const tr = make(t, { path: p, direction: 'receive', create: false });
     await assert.rejects(tr.prepare(never()), (e: unknown) => {
       isCode('ERR_UNSAFE_PIPE')(e);
@@ -604,7 +621,11 @@ describe('FifoTransport', { skip: noFifos }, () => {
     assert.ok(cpu.user + cpu.system < 150_000, `no busy loop: ${cpu.user + cpu.system} µs CPU in 300 ms`);
   });
 
-  test('without eofGuard, a writer that opens and closes without writing ends the stream empty', async (t) => {
+  const macosNoEmptySession =
+    process.platform === 'darwin' &&
+    "macOS: before the first byte, a writer that left looks like no writer yet (the reader sees no end-of-stream)";
+
+  test('without eofGuard, a writer that opens and closes without writing ends the stream empty', { skip: macosNoEmptySession }, async (t) => {
     const p = path.join(tmpDir(t), 'fifo');
     const tr = make(t, { path: p, direction: 'receive', eofGuard: false });
     await tr.prepare(never());
@@ -620,7 +641,8 @@ describe('FifoTransport', { skip: noFifos }, () => {
 
   test('nothing is lost before nextPeer(): data and an EOF-only session that arrive in the gap still reach the consumer', async (t) => {
     const dir = tmpDir(t);
-    for (const payload of ['early', '']) {
+    // macOS cannot see an EOF-only session (see macosNoEmptySession)
+    for (const payload of process.platform === 'darwin' ? ['early'] : ['early', '']) {
       const p = path.join(dir, payload || 'empty');
       const tr = make(t, { path: p, direction: 'receive', eofGuard: false });
       await tr.prepare(never());
@@ -671,10 +693,11 @@ describe('FifoTransport', { skip: noFifos }, () => {
 
   test('eofGuard defaults to on everywhere but Linux and Android (one extra fd held after prepare)', async (t) => {
     const dir = tmpDir(t);
-    const expected = { default: process.platform === 'linux' ? 1 : 2, forced: 2 };
+    // the read end, the guard, and the created FIFO's pin
+    const expected = { default: (process.platform === 'linux' ? 1 : 2) + PIN_FDS, forced: 2 + PIN_FDS };
     for (const [label, eofGuard] of [['default', undefined], ['forced', true]] as const) {
       const p = path.join(dir, label);
-      const fds0 = openFds();
+      const fds0 = await fdBaseline();
       const tr = make(t, { path: p, direction: 'receive', ...(eofGuard === undefined ? {} : { eofGuard }) });
       await tr.prepare(never());
       if (fds0 !== undefined) assert.equal(openFds()! - fds0, expected[label], label);
@@ -695,9 +718,10 @@ describe('FifoTransport', { skip: noFifos }, () => {
       } finally {
         Object.defineProperty(process, 'platform', real);
       }
-      const fds0 = openFds()!;
+      const fds0 = (await fdBaseline())!;
       await tr.prepare(never());
-      assert.equal(openFds()! - fds0, fds, platform);
+      // plus the created FIFO's pin: the process's real platform decides that
+      assert.equal(openFds()! - fds0, fds + PIN_FDS, platform);
       tr.release();
     }
   });
@@ -777,6 +801,60 @@ describe('FifoTransport', { skip: noFifos }, () => {
     await assert.rejects(polling, isCode('ABORT_ERR'));
     assert.equal(sender.settled(), undefined);
     assert.equal(fs.existsSync(q), false);
+  });
+
+  test("a FIFO removed before its peer came keeps its ends open a moment, for a peer whose open() found the path just before, without holding up settled() and so the endpoint's 'close'; not once the peer has come", { skip: process.platform !== 'linux' && 'reaching a removed FIFO through /proc/self/fd is Linux only' }, async (t) => {
+    const O_PATH = 0o10000000;
+    /** A writer's non-blocking open of the FIFO behind `pathFd`, found before the removal: 'opens' while a reader is there. */
+    const writerOpen = (pathFd: number): string => {
+      try {
+        fs.closeSync(fs.openSync(`/proc/self/fd/${pathFd}`, O_WRONLY | O_NONBLOCK));
+        return 'opens';
+      } catch (err) {
+        return String((err as NodeJS.ErrnoException).code);
+      }
+    };
+    const dir = tmpDir(t);
+    for (const direction of ['send', 'receive'] as const) {
+      const p = path.join(dir, `before-${direction}`);
+      const tr = make(t, { path: p, direction, eofGuard: false });
+      await tr.prepare(never());
+      // the path is looked up now, the FIFO reached after the removal: an open() that slept in between
+      const found = fs.openSync(p, O_PATH);
+      t.after(() => fs.closeSync(found));
+      tr.release();
+      assert.equal(fs.existsSync(p), false, `${direction}: removed at once`);
+      assert.equal(writerOpen(found), 'opens', `${direction}: a reader end is still open after the removal`);
+      assert.equal(tr.settled(), undefined, `${direction}: settled() does not wait for it, the path is free`);
+      await withTimeout(lingered(), 10_000, 'lingered()');
+      assert.equal(writerOpen(found), 'ENXIO', `${direction}: closed a moment later`);
+    }
+    // a session that began: nobody is on the way any more, so everything closes at once
+    const p = path.join(dir, 'after');
+    const tr = make(t, { path: p, direction: 'receive', eofGuard: false });
+    await tr.prepare(never());
+    const peer = await tr.nextPeer(never());
+    tr.commit();
+    peer.destroy();
+    await new Promise((resolve) => peer.once('close', resolve));
+    const found = fs.openSync(p, O_PATH);
+    t.after(() => fs.closeSync(found));
+    tr.release();
+    assert.equal(writerOpen(found), 'ENXIO', 'after a session: closed at once');
+    assert.equal(tr.settled(), undefined);
+
+    // a sender whose reader has opened the FIFO, before anything was written: that peer has come too
+    const q = path.join(dir, 'attached');
+    const st = make(t, { path: q, direction: 'send' });
+    await st.prepare(never());
+    const reader = rawReader(t, q);
+    const writer = await st.nextPeer(never());
+    writer.destroy();
+    reader.close();
+    const foundQ = fs.openSync(q, O_PATH);
+    t.after(() => fs.closeSync(foundQ));
+    st.release();
+    assert.equal(writerOpen(foundQ), 'ENXIO', 'a sender whose reader came: closed at once');
   });
 
   test('release() while prepare() is between awaits: a joining receiver never opens the FIFO afterwards', async (t) => {
@@ -999,4 +1077,386 @@ test('win32: prepare rejects ERR_UNSUPPORTED_PLATFORM', { skip: !isWindows && 'W
   const tr = new FifoTransport({ path: 'C:\\x', mode: 0o600, direction: 'receive', create: false });
   await assert.rejects(tr.prepare(never()), isCode('ERR_UNSUPPORTED_PLATFORM'));
   tr.release();
+});
+
+describe('probing reader (the default on macOS, whose kqueue never reports a FIFO writer leaving; forced here)', { skip: noFifos }, () => {
+  /** A prepared FIFO receiver with the probe forced, its peer (destroyed when the test ends) and the FIFO's path. */
+  async function probing(t: TestContext, opts: Partial<TransportOptions> = {}) {
+    const p = path.join(tmpDir(t), 'fifo');
+    const tr = make(t, { path: p, direction: 'receive', probeOtherEnd: true, ...opts });
+    await tr.prepare(never());
+    const peer = await tr.nextPeer(never());
+    t.after(() => peer.destroy());
+    return { p, tr, peer };
+  }
+
+  /** Spies on the probe's reads (the only fs.readSync calls with its 64 KiB buffer); `eof()` makes them return 0. */
+  function probeReads(t: TestContext): { count(): number; eof(): void } {
+    let calls = 0;
+    let eof = false;
+    const realReadSync = fsModule.readSync as (...args: unknown[]) => number;
+    t.mock.method(fsModule, 'readSync', function (this: unknown, ...args: unknown[]) {
+      const isProbe = Buffer.isBuffer(args[1]) && args[1].length === 64 * 1024;
+      if (isProbe) calls++;
+      if (isProbe && eof) return 0;
+      return realReadSync.apply(this, args);
+    });
+    return { count: () => calls, eof: () => (eof = true) };
+  }
+
+  test('data, then end-of-stream and close once the writer has left, with and without the eofGuard', async (t) => {
+    for (const eofGuard of [false, true]) {
+      const { p, tr, peer } = await probing(t, { eofGuard });
+      assert.equal(peer.writable, false);
+      const chunks: Buffer[] = [];
+      peer.on('data', (c: Buffer) => {
+        chunks.push(c);
+        tr.commit();
+      });
+      const ended = new Promise<void>((resolve) => peer.once('end', resolve));
+      const closed = new Promise<void>((resolve) => peer.once('close', resolve));
+      assert.equal(await withTimeout(shell(t, 'printf hello > "$1"', p), 10_000, 'writer exit'), 0);
+      await withTimeout(ended, 10_000, `eofGuard ${eofGuard}: 'end'`);
+      await withTimeout(closed, 10_000, `eofGuard ${eofGuard}: 'close'`);
+      assert.equal(Buffer.concat(chunks).toString(), 'hello');
+    }
+  });
+
+  test('a probe that finds the FIFO empty with no writer ends the stream, even when the socket never reports it', async (t) => {
+    const { p, peer } = await probing(t, { eofGuard: false });
+    const reads = probeReads(t);
+    const events: string[] = [];
+    peer.on('data', (c: Buffer) => events.push(`data ${c.toString()}`));
+    const ended = new Promise<void>((resolve) => peer.once('end', resolve));
+    peer.on('end', () => events.push('end'));
+    // The writer stays connected, so the socket itself sees no end-of-stream; only the probe can report one.
+    const wfd = fs.openSync(p, O_WRONLY | O_NONBLOCK);
+    t.after(() => fs.closeSync(wfd));
+    fs.writeSync(wfd, 'hello');
+    await waitFor('the data', () => events.length > 0);
+    reads.eof();
+    await withTimeout(ended, 10_000, "'end' from the probe");
+    assert.deepEqual(events, ['data hello', 'end']);
+  });
+
+  test('probes before the first byte never end the stream (read() returns 0 before any writer opened the FIFO)', async (t) => {
+    const { p, tr, peer } = await probing(t, { eofGuard: false });
+    const reads = probeReads(t);
+    const events: string[] = [];
+    peer.on('data', (c: Buffer) => {
+      events.push(`data ${c.toString()}`);
+      tr.commit();
+    });
+    peer.on('end', () => events.push('end'));
+    await sleep(300);
+    assert.deepEqual(events, [] as string[]);
+    assert.ok(reads.count() > 0, 'it probes while it waits');
+    assert.equal(await withTimeout(shell(t, 'printf hello > "$1"', p), 10_000, 'writer exit'), 0);
+    await waitFor("'end'", () => events.includes('end'));
+    assert.deepEqual(events, ['data hello', 'end']);
+  });
+
+  test('data a probe finds before any event is delivered, and from then on read() returning 0 ends the stream', async (t) => {
+    const { p, peer } = await probing(t, { eofGuard: false });
+    const wfd = fs.openSync(p, O_WRONLY | O_NONBLOCK);
+    let writerOpen = true;
+    t.after(() => writerOpen && fs.closeSync(wfd));
+    const chunks: string[] = [];
+    peer.on('data', (c: Buffer) => chunks.push(c.toString()));
+    const ended = new Promise<void>((resolve) => peer.once('end', resolve));
+    // Written from inside the first probe, just before its read(): the probe gets 'A' before any event can report it,
+    // as on macOS with a writer blocked in a write larger than the FIFO holds.
+    let found = 0;
+    const realReadSync = fsModule.readSync as (...args: unknown[]) => number;
+    t.mock.method(fsModule, 'readSync', function (this: unknown, ...args: unknown[]) {
+      const isProbe = Buffer.isBuffer(args[1]) && args[1].length === 64 * 1024;
+      if (isProbe && found === 0) fs.writeSync(wfd, 'A');
+      const n = realReadSync.apply(this, args);
+      if (isProbe && n > 0) found++;
+      return n;
+    });
+    await waitFor("'A'", () => chunks.length > 0);
+    assert.equal(found, 1, 'the probe found it');
+    fs.closeSync(wfd);
+    writerOpen = false;
+    await withTimeout(ended, 10_000, "'end'");
+    assert.equal(chunks.join(''), 'A');
+  });
+
+  test('a probe that found data runs the next one at once, though no event and no timer is due (as on macOS, where kqueue reports nothing while a writer is inside a write)', async (t) => {
+    const { peer } = await probing(t, { eofGuard: false });
+    // The probe finds 'A' that no epoll event reports (the mock makes it up), and after it the FIFO stays empty.
+    // Nothing else is due before withTimeout's own timer: a follow-up probe that does not keep the event loop from
+    // waiting in epoll_wait/kevent runs only when that timer fires.
+    let found = false;
+    let dataAt = 0;
+    let nextAt = 0;
+    let next!: () => void;
+    const nextProbe = new Promise<void>((resolve) => (next = resolve));
+    const realReadSync = fsModule.readSync as (...args: unknown[]) => number;
+    t.mock.method(fsModule, 'readSync', function (this: unknown, ...args: unknown[]) {
+      const isProbe = Buffer.isBuffer(args[1]) && args[1].length === 64 * 1024;
+      if (!isProbe) return realReadSync.apply(this, args);
+      if (!found) {
+        found = true;
+        (args[1] as Buffer)[0] = 0x41;
+        return 1;
+      }
+      if (dataAt > 0 && nextAt === 0) {
+        nextAt = performance.now();
+        next();
+      }
+      throw Object.assign(new Error('EAGAIN: resource temporarily unavailable, read'), { code: 'EAGAIN' });
+    });
+    const data = new Promise<string>((resolve) => peer.once('data', (c: Buffer) => {
+      dataAt = performance.now();
+      resolve(c.toString());
+    }));
+    assert.equal(await withTimeout(data, 10_000, "'A'"), 'A');
+    await withTimeout(nextProbe, 5_000, 'the probe after the one that found data');
+    assert.ok(nextAt - dataAt < 1_000, `the next probe came ${Math.round(nextAt - dataAt)} ms after the data`);
+  });
+
+  test('a probe that finds data keeps reading while the writer refills the FIFO, and passes it on as one chunk', async (t) => {
+    const { p, peer } = await probing(t, { eofGuard: false });
+    const wfd = fs.openSync(p, O_WRONLY | O_NONBLOCK);
+    let writerOpen = true;
+    t.after(() => writerOpen && fs.closeSync(wfd));
+    const chunks: string[] = [];
+    peer.on('data', (c: Buffer) => chunks.push(c.toString()));
+    const ended = new Promise<void>((resolve) => peer.once('end', resolve));
+    // A clock that moves 0.1 ms per look, so "keeps reading for 0.5 ms" is five more reads whatever the machine's load
+    let clock = performance.now();
+    t.mock.method(performance, 'now', () => (clock += 0.1));
+    // The first probe gets 'A' (written just before its read, before any event can report it), its next read finds
+    // the FIFO empty, and the one after that 'B': a writer refilling the FIFO a moment after the read made room.
+    let probes = 0;
+    const realReadSync = fsModule.readSync as (...args: unknown[]) => number;
+    t.mock.method(fsModule, 'readSync', function (this: unknown, ...args: unknown[]) {
+      const isProbe = Buffer.isBuffer(args[1]) && args[1].length === 64 * 1024;
+      if (isProbe) probes++;
+      if (isProbe && probes === 1) fs.writeSync(wfd, 'A');
+      if (isProbe && probes === 2) throw Object.assign(new Error('EAGAIN: resource temporarily unavailable, read'), { code: 'EAGAIN' });
+      if (isProbe && probes === 3) fs.writeSync(wfd, 'B');
+      return realReadSync.apply(this, args);
+    });
+    await waitFor("'AB'", () => chunks.join('') === 'AB');
+    assert.deepEqual(chunks, ['AB'], 'one chunk: the refill was read by the same probe');
+    fs.closeSync(wfd);
+    writerOpen = false;
+    await withTimeout(ended, 10_000, "'end'");
+  });
+
+  test('a probe that keeps finding data lets other work run every few ms, and passes the data on as it goes', async (t) => {
+    const { p, peer } = await probing(t, { eofGuard: false });
+    const wfd = fs.openSync(p, O_WRONLY | O_NONBLOCK);
+    let writerOpen = true;
+    t.after(() => writerOpen && fs.closeSync(wfd));
+    const events: string[] = [];
+    peer.on('data', (c: Buffer) => events.push(`data ${c.length}`));
+    const ended = new Promise<void>((resolve) => peer.once('end', resolve));
+    // 0.1 ms per look: a 4 ms slice is 40 reads, whatever the machine's load
+    let clock = performance.now();
+    t.mock.method(performance, 'now', () => (clock += 0.1));
+    // Every probe read finds one fresh byte, 200 in all: a writer that never pauses
+    let written = 0;
+    const realReadSync = fsModule.readSync as (...args: unknown[]) => number;
+    t.mock.method(fsModule, 'readSync', function (this: unknown, ...args: unknown[]) {
+      const isProbe = Buffer.isBuffer(args[1]) && args[1].length === 64 * 1024;
+      if (isProbe && written < 200) written += fs.writeSync(wfd, 'x');
+      return realReadSync.apply(this, args);
+    });
+    let other = true;
+    const elsewhere = () => {
+      events.push('other work');
+      if (other) setImmediate(elsewhere);
+    };
+    setImmediate(elsewhere);
+    await waitFor('200 bytes', () => written === 200 && events.filter((e) => e.startsWith('data')).length > 0);
+    fs.closeSync(wfd);
+    writerOpen = false;
+    await withTimeout(ended, 10_000, "'end'");
+    other = false;
+    const data = events.filter((e) => e.startsWith('data'));
+    assert.equal(data.reduce((sum, e) => sum + Number(e.split(' ')[1]), 0), 200);
+    assert.ok(data.length >= 3, `passed on in slices: ${data.join(', ')}`);
+    const first = events.indexOf(data[0]);
+    const last = events.lastIndexOf(data.at(-1)!);
+    assert.ok(events.slice(first, last).includes('other work'), 'other work ran between the slices');
+  });
+
+  test("a 'data' listener that destroys the stream stops the probe at once: no read on the fd, whose number may then belong to another file", async (t) => {
+    const { p, peer } = await probing(t, { eofGuard: false });
+    // a writer stays connected: a real read finds the FIFO empty (EAGAIN), never the end of the stream
+    const wfd = fs.openSync(p, O_WRONLY | O_NONBLOCK);
+    t.after(() => fs.closeSync(wfd));
+    // The first probe read fills the whole 64 KiB buffer (made up by the mock: no FIFO holds that much everywhere,
+    // 8 KiB on macOS), so the probe passes it on and would read on at once
+    let probes = 0;
+    let afterDestroy = 0;
+    const realReadSync = fsModule.readSync as (...args: unknown[]) => number;
+    t.mock.method(fsModule, 'readSync', function (this: unknown, ...args: unknown[]) {
+      const isProbe = Buffer.isBuffer(args[1]) && args[1].length === 64 * 1024;
+      if (isProbe && peer.destroyed) afterDestroy++;
+      if (isProbe && probes++ === 0) {
+        (args[1] as Buffer).fill(1);
+        return 64 * 1024;
+      }
+      return realReadSync.apply(this, args);
+    });
+    const got = new Promise<number>((resolve) => peer.once('data', (c: Buffer) => {
+      peer.destroy();
+      resolve(c.length);
+    }));
+    assert.equal(await withTimeout(got, 10_000, 'the first chunk'), 64 * 1024);
+    await sleep(100);
+    assert.equal(afterDestroy, 0, 'no probe read after destroy()');
+  });
+
+  test('a slow consumer gets every byte in order from a writer with pauses, while probes run in the gaps (1 MiB)', async (t) => {
+    const dir = tmpDir(t);
+    const src = path.join(dir, 'src');
+    const data = Buffer.alloc(1024 * 1024);
+    for (let i = 0; i < data.length; i += 4) data.writeUInt32BE(i / 4, i);
+    fs.writeFileSync(src, data);
+    const { p, tr, peer } = await probing(t);
+    const reads = probeReads(t);
+    const chunks: Buffer[] = [];
+    peer.on('data', (c: Buffer) => {
+      chunks.push(c);
+      tr.commit();
+      peer.pause();
+      setTimeout(() => peer.resume(), chunks.length % 8 === 0 ? 10 : 0);
+    });
+    const ended = new Promise<void>((resolve) => peer.once('end', resolve));
+    // 16 pieces of 64 KiB, 20 ms apart: the reader is idle in between, so the probe runs
+    const writer = 'i=0; while [ $i -lt 16 ]; do dd if="$2" bs=65536 skip=$i count=1 2>/dev/null; sleep 0.02; i=$((i+1)); done > "$1"';
+    const exited = shell(t, writer, p, src);
+    await withTimeout(ended, 30_000, "'end'");
+    assert.equal(await withTimeout(exited, 10_000, 'writer exit'), 0);
+    assert.ok(Buffer.concat(chunks).equals(data), 'every byte, in order');
+    assert.ok(reads.count() > 0, 'probes ran during the transfer');
+  });
+
+  test('bytes a probe reads before the socket does come out in order with the bytes before and after them', async (t) => {
+    const { p, peer } = await probing(t, { eofGuard: false });
+    const wfd = fs.openSync(p, O_WRONLY | O_NONBLOCK);
+    t.after(() => fs.closeSync(wfd));
+    const chunks: string[] = [];
+    peer.on('data', (c: Buffer) => chunks.push(c.toString()));
+    fs.writeSync(wfd, 'A');
+    await waitFor("'A'", () => chunks.length === 1);
+    // Written from inside the first probe, just before its read(): the probe gets 'B' before the socket can.
+    let stolen = 0;
+    const realReadSync = fsModule.readSync as (...args: unknown[]) => number;
+    t.mock.method(fsModule, 'readSync', function (this: unknown, ...args: unknown[]) {
+      const isProbe = Buffer.isBuffer(args[1]) && args[1].length === 64 * 1024;
+      if (isProbe && stolen === 0) fs.writeSync(wfd, 'B');
+      const n = realReadSync.apply(this, args);
+      if (isProbe && n > 0) stolen++;
+      return n;
+    });
+    await waitFor('the probe', () => stolen > 0);
+    fs.writeSync(wfd, 'C');
+    await waitFor("'C'", () => chunks.join('').includes('C'));
+    t.mock.restoreAll();
+    assert.equal(chunks.join(''), 'ABC');
+    // at least 'B'; under load a probe may get to 'C' first too
+    assert.ok(stolen >= 1);
+  });
+
+  test('destroy() stops the probing: no read on the fd afterwards, whose number may then belong to another file', async (t) => {
+    const { p, peer } = await probing(t, { eofGuard: false });
+    const wfd = fs.openSync(p, O_WRONLY | O_NONBLOCK);
+    t.after(() => fs.closeSync(wfd));
+    const got = new Promise<void>((resolve) => peer.once('data', () => resolve()));
+    fs.writeSync(wfd, 'x');
+    await withTimeout(got, 10_000, 'data');
+    const reads = probeReads(t);
+    await sleep(100);
+    const idle = reads.count();
+    assert.ok(idle > 0, 'the idle reader probes');
+    // once data has come, backs off to every 8 ms (1, 2, 4, then 8): about 14 probes in 100 ms, never a busy loop
+    assert.ok(idle <= 18, `${idle} probes in 100 ms`);
+    peer.destroy();
+    const after = reads.count();
+    await sleep(200);
+    assert.equal(reads.count(), after, 'no probe after destroy()');
+  });
+});
+
+describe('probing writer (the default on macOS, whose kqueue never reports a FIFO reader leaving; forced here)', { skip: noFifos }, () => {
+  /** A FIFO sender whose peer is attached to a raw reader that never reads. Destroyed/closed when the test ends. */
+  async function attached(t: TestContext, opts: Partial<TransportOptions> = {}) {
+    const p = path.join(tmpDir(t), 'fifo');
+    const tr = make(t, { path: p, direction: 'send', ...opts });
+    await tr.prepare(never());
+    const reader = rawReader(t, p);
+    const peer = await tr.nextPeer(never());
+    t.after(() => peer.destroy());
+    return { peer, reader };
+  }
+
+  /** Spies on zero-byte writes (only the probe makes them); `epipe()` makes them fail as if no reader were left. */
+  function zeroWrites(t: TestContext): { count(): number; epipe(): void } {
+    let calls = 0;
+    let fail = false;
+    const realWriteSync = fsModule.writeSync as (...args: unknown[]) => number;
+    t.mock.method(fsModule, 'writeSync', function (this: unknown, ...args: unknown[]) {
+      const isProbe = Buffer.isBuffer(args[1]) && args[1].length === 0;
+      if (isProbe) calls++;
+      if (isProbe && fail) throw Object.assign(new Error('EPIPE: broken pipe, write'), { code: 'EPIPE', syscall: 'write' });
+      return realWriteSync.apply(this, args);
+    });
+    return { count: () => calls, epipe: () => (fail = true) };
+  }
+
+  /** Writes more than a FIFO holds; resolves with the peer's 'error' (or its write's), or 'none' after `ms`. */
+  function fillAndWatch(peer: Duplex): Promise<unknown> {
+    return new Promise((resolve) => {
+      peer.once('error', resolve);
+      peer.write(Buffer.alloc(4 * 1024 * 1024), (err?: Error | null) => err && resolve(err));
+    });
+  }
+
+  test('a reader that leaves while writes wait on the full FIFO fails the writer EPIPE (the platform default, and probing)', async (t) => {
+    for (const probeOtherEnd of [undefined, true]) {
+      const { peer, reader } = await attached(t, probeOtherEnd === undefined ? {} : { probeOtherEnd });
+      const failed = fillAndWatch(peer);
+      await sleep(50);
+      assert.ok(peer.writableLength > 0, 'the write waits for room');
+      reader.close();
+      const err = await withTimeout(failed, 10_000, `probeOtherEnd ${probeOtherEnd}: the writer's EPIPE`);
+      assert.equal((err as NodeJS.ErrnoException).code, 'EPIPE');
+    }
+  });
+
+  test('a probe that finds no reader fails the writer EPIPE, even when the socket is never told', async (t) => {
+    const { peer } = await attached(t, { probeOtherEnd: true });
+    const writes = zeroWrites(t);
+    const failed = fillAndWatch(peer);
+    await waitFor('a probe', () => writes.count() > 0);
+    // the reader stays: only the probe can report it gone
+    writes.epipe();
+    const err = await withTimeout(failed, 10_000, "the writer's EPIPE");
+    assert.equal((err as NodeJS.ErrnoException).code, 'EPIPE');
+    assert.equal(peer.destroyed, true);
+  });
+
+  test('no probe while no write waits; backed off to every 50 ms while one does; none after destroy()', async (t) => {
+    const { peer } = await attached(t, { probeOtherEnd: true });
+    const writes = zeroWrites(t);
+    await withTimeout(new Promise<void>((resolve, reject) => peer.write('x', (err) => (err ? reject(err) : resolve()))), 10_000, 'a write that fits');
+    await sleep(150);
+    assert.equal(writes.count(), 0, 'nothing waits: no probe');
+    void fillAndWatch(peer);
+    await sleep(300);
+    const waiting = writes.count();
+    // 1+2+4+8+16+32 ms, then every 50 ms: about 10 in 300 ms
+    assert.ok(waiting >= 3 && waiting <= 12, `${waiting} probes in 300 ms`);
+    peer.destroy();
+    const after = writes.count();
+    await sleep(200);
+    assert.equal(writes.count(), after, 'no probe after destroy()');
+  });
 });

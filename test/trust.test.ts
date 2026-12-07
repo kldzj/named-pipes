@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
-import { currentUid, isTrustedDir, isUnsafePipe } from '../src/transport/trust';
+import { currentUid, isTrustedDir, isUnsafePipe, keepsYourEntries } from '../src/transport/trust';
 
 // The pure trust rule shared by the FIFO and the socket transport. The transports' own tests cover
 // how they apply it (test/transport-fifo.test.ts, test/transport-socket.test.ts).
@@ -129,4 +129,34 @@ test('currentUid: the effective uid, which owns what this process creates; the r
     proc.geteuid = saved.geteuid;
     proc.getuid = saved.getuid;
   }
+});
+
+test("keepsYourEntries, where a socket join may make its private link: only a sticky directory owned by you or root, not named by another user's symlink", () => {
+  const me = 1000;
+  const other = 1001;
+  // [directory owner, mode, owner of the symlink naming it (undefined: not a symlink), keeps your entries?]
+  const table: Array<[number, number, number | undefined, boolean]> = [
+    [0, 0o41777, undefined, true], // /tmp
+    [me, 0o41777, undefined, true],
+    [me, 0o41775, undefined, true],
+    [0, 0o41777, 0, true], // macOS /tmp -> /private/tmp
+    [me, 0o41777, me, true],
+    // no sticky bit: anyone who may write to it may rename or remove your entries
+    [me, 0o40777, undefined, false],
+    [0, 0o40777, undefined, false],
+    [me, 0o40700, undefined, false], // private: no link needed there, and none is made
+    // another user's sticky directory: its owner may rename or remove anything in it
+    [other, 0o41777, undefined, false],
+    [other, 0o41777, 0, false],
+    // named by another user's symlink: they could re-point it at a directory of their own
+    [0, 0o41777, other, false],
+    [me, 0o41777, other, false],
+  ];
+  for (const [uid, mode, linkUid, keeps] of table) {
+    const dir = linkUid === undefined ? { uid, mode } : { uid, mode, linkUid };
+    assert.equal(keepsYourEntries(dir, me), keeps, `dir ${uid} 0o${mode.toString(8)}, link ${String(linkUid)}`);
+  }
+  // running as root: root's sticky directory
+  assert.equal(keepsYourEntries({ uid: 0, mode: 0o41777 }, 0), true);
+  assert.equal(keepsYourEntries({ uid: other, mode: 0o41777 }, 0), false);
 });

@@ -40,6 +40,19 @@ export function isTrustedDir(dir: DirInfo, myUid: number): boolean {
 }
 
 /**
+ * A sticky directory owned by you or root, and not named by another user's symlink, such as /tmp: others may create
+ * entries in it, but only you or root can rename or remove yours. So a directory you create in it stays yours, at its
+ * name, with only what you put in it.
+ */
+export function keepsYourEntries(dir: DirInfo, myUid: number): boolean {
+  return (
+    isTrustedUid(dir.uid, myUid) &&
+    (dir.mode & 0o1000) !== 0 &&
+    (dir.linkUid === undefined || isTrustedUid(dir.linkUid, myUid))
+  );
+}
+
+/**
  * True for a pipe that another user may have planted. A pipe is safe if it belongs to you or root, or if its
  * directory is trusted (see isTrustedDir), so nobody else could have created it there. Anything else is refused: a
  * fixed name in /tmp, a group-writable directory, a private-looking directory such as /tmp/myapp that another user

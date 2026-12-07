@@ -10,6 +10,8 @@ import { NamedPipeError } from '../src/errors';
 import { noFifos, runNode, tmpDir } from './helpers';
 
 const posix = { skip: noFifos };
+/** Where an owned FIFO's inode is pinned (an O_PATH fd), and /proc/self/fd shows it. */
+const pinsInodes = process.platform === 'linux' && fs.existsSync('/proc/self/fd');
 const cleanupModule = JSON.stringify(path.join(__dirname, '../src/cleanup'));
 const mkfifoModule = JSON.stringify(path.join(__dirname, '../src/mkfifo'));
 
@@ -20,14 +22,55 @@ test('releaseOwned removes the FIFO it created', posix, async (t) => {
   assert.equal(fs.existsSync(p), false);
 });
 
-test('releaseOwned leaves a FIFO that was replaced (different inode)', posix, async (t) => {
+test('releaseOwned leaves a FIFO that was replaced, also when the file system hands out the freed inode number again (20 rounds)', posix, async (t) => {
+  const dir = tmpDir(t);
+  for (let i = 0; i < 20; i++) {
+    const p = path.join(dir, `f${i}`);
+    await mkfifo(p);
+    const entry = own(p);
+    fs.unlinkSync(p);
+    await mkfifo(p);
+    // ext4 gives a freed inode number to the next new file; on Linux our FIFO's inode is pinned, so it cannot
+    const reused = fs.lstatSync(p).ino === entry.ino;
+    if (pinsInodes) assert.equal(reused, false, `round ${i}: the replacement got our inode number`);
+    releaseOwned(entry);
+    // unpinned, a replacement with our inode number cannot be told apart (stillOurs); elsewhere it must stay
+    if (!reused) assert.ok(fs.lstatSync(p).isFIFO(), `round ${i}: the replacement was removed`);
+    fs.unlinkSync(p);
+  }
+});
+
+/** The fds of this process that refer to `p` (Linux: /proc/self/fd). */
+function fdsOn(p: string): string[] {
+  return fs.readdirSync('/proc/self/fd').filter((fd) => {
+    try {
+      return fs.readlinkSync(`/proc/self/fd/${fd}`) === p;
+    } catch {
+      return false; // closed since the listing (the listing's own fd)
+    }
+  });
+}
+
+test('Linux: a registered FIFO is pinned by one fd, which gives it no reader; release closes it', { skip: !pinsInodes && 'Linux only: O_PATH' }, async (t) => {
+  const p = path.join(tmpDir(t), 'f');
+  await mkfifo(p);
+  const entry = own(p);
+  assert.equal(fdsOn(p).length, 1, 'one pin while registered');
+  // a sender polls with this open and must still see "no reader"
+  assert.throws(() => fs.openSync(p, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK), { code: 'ENXIO' });
+  releaseOwned(entry);
+  assert.equal(fs.existsSync(p), false);
+  assert.deepEqual(fdsOn(p), [], 'the pin is closed');
+  assert.deepEqual(fdsOn(`${p} (deleted)`), [], 'the pin is closed (after the unlink)');
+});
+
+test('Linux: the pin is closed when the FIFO turns out not to be ours any more', { skip: !pinsInodes && 'Linux only: O_PATH' }, async (t) => {
   const p = path.join(tmpDir(t), 'f');
   await mkfifo(p);
   const entry = own(p);
   fs.unlinkSync(p);
-  await mkfifo(p);
   releaseOwned(entry);
-  assert.ok(fs.lstatSync(p).isFIFO());
+  assert.deepEqual(fdsOn(`${p} (deleted)`), [], 'the pin is closed');
 });
 
 test('releaseOwned leaves a regular file that replaced the FIFO', posix, async (t) => {

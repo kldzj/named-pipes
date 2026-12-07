@@ -24,7 +24,6 @@ import {
   SLOW,
   assertNoLeaks,
   closeOf,
-  codeOf,
   collecting,
   fsIdle,
   isCode,
@@ -377,16 +376,14 @@ for (const kind of ['fifo', 'socket'] as const) {
   });
 }
 
-// A sender hosting a Unix socket that has already written commits as soon as a receiver connects,
-// and closing its listener removes the socket file, usually before the receiver in the other process sees its
-// connection made. In a directory others can create entries in, such as /tmp, the receiver would then be refused
-// (ERR_UNSAFE_PIPE) most of the time under load, were it not for the look at the path right after net.connect()
-// returned, which proves it reached the socket it checked. 40 sessions in a row, each joined by a receiver in one
-// child process.
-// Still refused, rarely (likelier on a busy machine), when the child is held up between its connect(2) and that
-// look long enough for the host to commit and remove the file. So this tolerates refusals of exactly that kind, and
-// no other failure, as long as at least 36 of the 40 get their data.
-test('Linux only, cross-process: 40 receivers in a child process each join a Unix socket whose sender has already written, in a sticky directory like /tmp: at least 36 get the data, and any other is refused only because the socket was gone right after its connect', { skip: process.platform !== 'linux' && "the look at the socket file right after the connect is made on Linux only: elsewhere such a join can still be refused" }, async (t) => {
+// A sender hosting a Unix socket that has already written commits as soon as a receiver connects, and closing its
+// listener removes the socket file, usually before the receiver in the other process sees its connection made. In a
+// directory others can create entries in, such as /tmp, a receiver that could only look at the path again would then
+// have to refuse (ERR_UNSAFE_PIPE): it cannot tell that from another user's socket swapped in and removed again. A
+// receiver here connects through a pin on the socket it checked (Linux) or a private link to it (macOS), which reach
+// that very socket whatever happens at the path, so every session gets its data. 40 sessions in a row, each joined by a
+// receiver in one child process.
+test('Linux and macOS, cross-process: 40 receivers in a child process each join a Unix socket whose sender has already written, in a sticky directory like /tmp, and all 40 get the data', { skip: process.platform !== 'linux' && process.platform !== 'darwin' && 'a join reaches the socket it checked whatever happens at the path on Linux and macOS only' }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'np-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const shared = path.join(dir, 'shared');
@@ -448,24 +445,12 @@ test('Linux only, cross-process: 40 receivers in a child process each join a Uni
     child.stdin.write(pipe.path + '\n');
     await withTimeout(answered, SLOW, `session ${i}: the child's receiver`);
     const got = JSON.parse(results[i]) as { data?: string; code?: string; message?: string };
-    if (got.data === `session ${i}` && errors.length === 0) outcomes.push('ok');
-    // the receiver refused because the socket was gone right after its connect; the host's sender finishes (what
-    // it wrote fitted in the connection's buffer) or fails EPIPE
-    else if (
-      got.code === 'ERR_UNSAFE_PIPE' &&
-      got.message?.includes('the socket disappeared right after connecting') === true &&
-      errors.every((err) => codeOf(err) === 'EPIPE')
-    ) {
-      outcomes.push('refused');
-    } else outcomes.push({ session: i, got, errors: errors.map(String) });
+    outcomes.push(got.data === `session ${i}` && errors.length === 0 ? 'ok' : { session: i, got, errors: errors.map(String) });
     await withTimeout(pipe.destroy(), SLOW, `session ${i}: pipe.destroy()`);
   }
   child.stdin.end();
-  assert.equal(outcomes.length, 40);
-  assert.deepEqual(outcomes.filter((o) => o !== 'ok' && o !== 'refused'), [], 'no failure of another kind');
-  const ok = outcomes.filter((o) => o === 'ok').length;
-  if (ok < 40) t.diagnostic(`${40 - ok} of 40 refused because the socket was gone right after the connect`);
-  assert.ok(ok >= 36, `only ${ok} of 40 sessions delivered their data`);
+  assert.deepEqual(outcomes, Array(40).fill('ok'));
+  assert.deepEqual(fs.readdirSync(shared), [], 'nothing left behind in the shared directory');
 });
 
 test('compat aliases force their transport: other options are kept, a conflicting transport → TypeError', (t) => {

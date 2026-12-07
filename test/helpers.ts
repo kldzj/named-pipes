@@ -10,6 +10,7 @@ import * as path from 'node:path';
 import * as assert from 'node:assert/strict';
 import { finished, type Readable } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { lingered } from '../src/cleanup';
 import { NamedPipeError } from '../src/errors';
 import { NamedPipe } from '../src/pipe';
 
@@ -106,10 +107,22 @@ export function tmpDir(t: TestContext): string {
   return dir;
 }
 
+/** The fds a FIFO this process created holds while it is registered for removal: Linux pins its inode (O_PATH). */
+export const PIN_FDS = process.platform === 'linux' ? 1 : 0;
+
 /** A Unix socket path inside `dir`, or a unique `\\.\pipe\` name on Windows. */
 export function socketPath(dir: string, name: string): string {
   if (isWindows) return `\\\\.\\pipe\\np-${randomBytes(4).toString('hex')}-${name}`;
   return path.join(dir, name + '.sock');
+}
+
+/**
+ * openFds() to count from, once the ends of FIFOs removed before their peer came (held open a moment on purpose, by
+ * this or an earlier test) have closed: they would otherwise close while counting.
+ */
+export async function fdBaseline(): Promise<number | undefined> {
+  await lingered();
+  return openFds();
 }
 
 /** Number of open fds of this process, or undefined where it cannot be counted (Windows). */
@@ -329,9 +342,13 @@ function multisetDiff(before: string[], after: string[]): { added: string[]; rem
  * callback has run. Measured for a pipe server, a client and the connection it accepted, destroyed idle, mid-transfer
  * or after an end(): gone within 3 turns of the event loop on Linux (Unix sockets) and on Windows 10 (named pipes,
  * whose cancelled reads complete through the I/O completion port first). Two turns, as before, were too few on
- * Windows. 5 leaves a margin; a handle or timer that is still there then is a leak.
+ * Windows. 5 leaves a margin; a handle or timer that is still there then is a leak. First, the ends of FIFOs removed
+ * before their peer came, which stay open a moment on purpose, are let close.
  */
-const settle = () => turns(5);
+const settle = async (): Promise<void> => {
+  await lingered();
+  await turns(5);
+};
 
 export async function snapshot(): Promise<Snapshot> {
   await settle();

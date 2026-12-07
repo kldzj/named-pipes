@@ -393,7 +393,7 @@ unchanged.
 | `EEXIST` | `create: true`, but something is at the path, often a FIFO left by a killed run | use a random name, `create: 'auto'`, or remove the file |
 | `ENOENT` | joining, and there is no pipe; often the receiver connected before the sender | start the hosting side first, or use `create: 'auto'` |
 | `EADDRINUSE` | hosting a named pipe or Unix socket whose name is taken, or whose socket file is stale | pick another name; remove a stale socket file |
-| `ECONNREFUSED` | joining a Unix socket nobody listens on (a stale socket file) | remove the stale socket file, or use another name |
+| `ECONNREFUSED` | joining a Unix socket nobody listens on: a stale socket file, or a host that was just closing | remove the socket file if its host is gone; otherwise join again once a host listens |
 | `EACCES` | no permission for the path or its directory; a Unix socket host also reports a missing directory this way (a FIFO host gets `ENOENT`) | check the mode, and that the directory exists |
 | `ERR_NOT_A_FIFO` | the path exists but is not a FIFO (a symlink is not followed) | use another path |
 | `ENOTSOCK` | joining a Unix socket, but the path is not a socket (a symlink is not followed) | use another path |
@@ -443,17 +443,21 @@ a few of them can starve the threadpool and hang the process, the very problem t
 
 ### macOS and other BSDs
 
+macOS does not tell either end of a FIFO that the other end has left, so endpoints there check for themselves while
+they wait: a receiver notices the end of the stream, and a sender a reader that has gone, within 50 ms, using next to
+no CPU meanwhile.
+
 BSD FIFOs can report end-of-stream to a reader before any writer has opened the pipe. To prevent that, a receiver on a
 FIFO (anywhere but Linux and Android) also holds the FIFO open for writing until the first byte arrives (the
 *eofGuard*). Consequences:
 
 - The receiver needs write permission on the FIFO, else `connect()` fails with `EACCES`.
-- A writer that opens the pipe and leaves without writing anything produces no end-of-stream; bound the wait with
-  `openTimeout` or `signal`.
+- A writer that opens the pipe and leaves without writing anything produces no end-of-stream (on macOS not even
+  without the eofGuard); bound the wait with `openTimeout` or `signal`.
 
-`NAMED_PIPES_EOF_GUARD=0` turns the eofGuard off, for example for a FIFO the receiver may only read (it can then see
-end-of-stream too early); `NAMED_PIPES_EOF_GUARD=1` turns it on anywhere. The variable is read when an endpoint is
-created.
+`NAMED_PIPES_EOF_GUARD=0` turns the eofGuard off, for example for a FIFO the receiver may only read (on the other BSDs,
+it can then see end-of-stream too early);
+`NAMED_PIPES_EOF_GUARD=1` turns it on anywhere. The variable is read when an endpoint is created.
 
 ### Windows
 
@@ -480,12 +484,12 @@ differences come from Windows itself:
   byte that programs such as ffmpeg add. A path longer than the OS accepts fails with `EINVAL` before anything is
   created or connected to.
 - The socket file gets exactly `mode`; to connect, the other side needs write permission on it.
-- Between two endpoints of this library, put the socket in a directory only you can write to (for example from
-  `fs.mkdtempSync()`), or let the receiver host. In a shared directory such as `/tmp`, a hosting sender that already
-  has data can start sending before the joining receiver has [checked](#security) the socket. The receiver then fails
-  with `ERR_UNSAFE_PIPE` (rarely on Linux, usually on macOS), and the data is lost: the sender fails with `EPIPE`, or
-  finishes as if it had been delivered. On macOS, default names are already in a private per-user directory. FIFOs
-  and ffmpeg are not affected.
+- A hosting sender that already has data starts sending as soon as a receiver connects, and removes its socket file at
+  that moment. Host it in a directory only you can write to (for example from `fs.mkdtempSync()`), and a receiver
+  joining it always gets the data. Elsewhere it does too on Linux, and on macOS in `/tmp`. In another directory others
+  can write to, on macOS or on Linux without `/proc`, the receiver can fail with `ERR_UNSAFE_PIPE` instead, and the data
+  is lost: the sender fails with `EPIPE`, or ends without an error although nothing was delivered. FIFOs and ffmpeg are
+  not affected.
 - A reader that sends data back while the sender closes can see `ECONNRESET` instead of a clean end-of-stream. ffmpeg
   never sends anything back.
 

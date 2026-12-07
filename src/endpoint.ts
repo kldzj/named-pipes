@@ -322,7 +322,8 @@ export class EndpointCore {
    * Calls `done` once the transport has settled: at once if nothing of it is in flight, else as soon as what was
    * in flight has finished and released what it made meanwhile (a FIFO from an mkfifo that was still running). The
    * owner's `_destroy()` calls back through this, so its `'close'`, and with it `finished()`, `pipeline()` and
-   * `pipe.destroy()`, means the endpoint has left nothing behind. `close()` itself stays synchronous.
+   * `pipe.destroy()`, means the endpoint has left nothing behind (but the two ends of a FIFO it removed before its peer
+   * came, held open a moment longer for a peer on its way; see releaseOwned). `close()` itself stays synchronous.
    */
   afterSettled(done: () => void): void {
     const settling = this.transport.settled();

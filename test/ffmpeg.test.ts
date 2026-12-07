@@ -633,14 +633,20 @@ describe('ffmpeg end to end', { skip: found === undefined ? 'ffmpeg not found (s
         const before = await snapshot();
         const sender = await withTimeout(pipe.createSender(via).connect(), SLOW, 'connect()');
         const ff = spawn(ffmpeg, [...QUIET, ...RAWVIDEO, '-i', url(pipe.path), '-frames:v', '5', ...FRAMEMD5]);
-        guardSenders(ff, sender);
+        // The sender must notice by itself that ffmpeg left the pipe: this guard only stops one that never does.
+        let guard: NodeJS.Timeout | undefined;
+        ff.once('error', (err) => sender.destroy(err));
+        ff.once('exit', () => {
+          guard = setTimeout(() => sender.destroy(new Error('the sender had not failed 5 s after ffmpeg exited')), 5_000);
+        });
         const sent: Buffer[] = [];
         const failure = await pipeline(rgbFrames(500, sent), sender).then(
           () => assert.fail('the pipeline resolved, but ffmpeg read only 5 of 500 frames'),
           (err: unknown) => err,
         );
         const run = await ff.done;
-        // EPIPE, not the exit guard's "ffmpeg exited (0)": the sender fails as soon as ffmpeg has left the pipe
+        clearTimeout(guard);
+        // EPIPE: the sender fails as soon as ffmpeg has left the pipe, with or without a guard on its exit
         assert.ok(
           failure instanceof NamedPipeError && failure.code === 'EPIPE',
           `expected EPIPE, the pipeline rejected with ${String(failure)}; ${explain(run)}`,

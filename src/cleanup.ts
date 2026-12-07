@@ -1,14 +1,17 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, unlinkSync } from 'node:fs';
 import { NamedPipeError, fromErrno } from './errors';
 import { debug } from './debug';
+import { PATH_FD_FLAGS, pathFdsWork } from './pathfd';
 
+/** A FIFO this process created, known by its device and inode number. */
 export interface OwnedFifo {
   readonly path: string;
   readonly dev: number;
   readonly ino: number;
 }
 
-const owned = new Set<OwnedFifo>();
+/** Each registered FIFO, with the O_PATH fd that pins its inode where there is one (see pinInode). */
+const owned = new Map<OwnedFifo, number | undefined>();
 let hookInstalled = false;
 
 function installExitHook(): void {
@@ -17,7 +20,7 @@ function installExitHook(): void {
   // Runs on normal exit and process.exit() only. A process killed by a signal (SIGKILL, or SIGINT/SIGTERM
   // without a handler) never reaches it and leaves its FIFOs behind; that is accepted.
   process.on('exit', () => {
-    for (const entry of [...owned]) {
+    for (const entry of [...owned.keys()]) {
       try {
         releaseOwned(entry);
       } catch (err) {
@@ -27,21 +30,90 @@ function installExitHook(): void {
   });
 }
 
-/** Registers the FIFO at `path`, which this process just created, for removal on exit or release. */
+/**
+ * Registers the FIFO at `path`, which this process just created, for removal on exit or release. Where it can, it pins
+ * the FIFO's inode first (pinInode) and takes the identity from the pinned file itself.
+ */
 export function own(path: string): OwnedFifo {
+  const pin = pinInode(path);
   let st;
   try {
-    st = lstatSync(path);
+    st = pin === undefined ? lstatSync(path) : fstatSync(pin);
   } catch (err) {
+    if (pin !== undefined) closeQuietly(pin, path);
     throw fromErrno(err, path);
   }
   if (!st.isFIFO()) {
+    // O_PATH|O_NOFOLLOW opens a symlink swapped in as the symlink: refused here like any other non-FIFO
+    if (pin !== undefined) closeQuietly(pin, path);
     throw new NamedPipeError(`${path} is not a FIFO`, { code: 'ERR_NOT_A_FIFO', path });
   }
   const entry: OwnedFifo = { path, dev: st.dev, ino: st.ino };
-  owned.add(entry);
+  owned.set(entry, pin);
   installExitHook();
   return entry;
+}
+
+/**
+ * Pins the inode at `path` with an O_PATH fd, which refers to the file without opening it: a FIFO pinned this way
+ * gains no reader or writer. While a reference to an inode is open, its number cannot be given to a new file (ext4
+ * hands a freed one out again at once), so a FIFO created at the path after ours was removed can never match our
+ * device and inode number. Linux only. Best effort: undefined if it cannot pin; dev and ino are then compared as is.
+ */
+function pinInode(path: string): number | undefined {
+  if (pathFdsWork() !== true) return undefined;
+  try {
+    return openSync(path, PATH_FD_FLAGS);
+  } catch (err) {
+    debug('%s: could not pin its inode: %o', path, err);
+    return undefined;
+  }
+}
+
+/** Unregisters `entry` and closes its pin: only once nothing is left to compare against it (after the unlink). */
+function forget(entry: OwnedFifo): void {
+  const pin = owned.get(entry);
+  owned.delete(entry);
+  if (pin !== undefined) closeQuietly(pin, entry.path);
+}
+
+function closeQuietly(fd: number, path: string): void {
+  try {
+    closeSync(fd);
+  } catch (err) {
+    debug('%s: close(%d) failed: %o', path, fd, err);
+  }
+}
+
+/**
+ * How long the ends of a FIFO removed before its peer came stay open (see releaseOwned): long enough for a peer's
+ * open() that had looked up the path just before to reach them, even on a loaded machine.
+ */
+const LINGER_MS = 50;
+/** The ends of removed FIFOs still held open (see hold), each as a promise that resolves once they are closed. */
+const held = new Set<Promise<void>>();
+
+/**
+ * Closes `fds`, the ends of the FIFO at `path` just removed, LINGER_MS from now. A peer whose open() reaches that FIFO
+ * meanwhile gets them and does not block: a reader sees an empty stream, a writer's data goes nowhere (or its write
+ * fails EPIPE). The path is free at once, so no endpoint waits for this; the timer does keep the process alive, so one
+ * that is about to exit still holds them that long (process.exit() cannot: the exit hook closes them at once).
+ */
+function hold(fds: number[], path: string): void {
+  debug('%s: holding its ends for %d ms', path, LINGER_MS);
+  const closed = new Promise<void>((resolve) => {
+    setTimeout(() => {
+      for (const fd of fds) closeQuietly(fd, path);
+      held.delete(closed);
+      resolve();
+    }, LINGER_MS);
+  });
+  held.add(closed);
+}
+
+/** Resolves once no end of a removed FIFO is held open any more (see hold): for a test that counts open fds. */
+export async function lingered(): Promise<void> {
+  while (held.size > 0) await Promise.all(held);
 }
 
 /** As every open of this package: never block, never follow a symlink as the last component, no controlling terminal. */
@@ -62,11 +134,15 @@ const WAKE_FLAGS = constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0) | (constan
  * place and stays registered: false, and a later call (another release, or the exit hook) tries again. An end its
  * mode forbids (EACCES, EPERM) or that has no reader (ENXIO) is no such reason: then it is removed unopened, as no
  * wait would change that. If the removal fails (it throws), the entry stays registered too.
+ *
+ * A peer whose open() looked up the path just before the unlink reaches the FIFO itself a moment later, and if both fds
+ * are closed by then it waits there for good all the same. With `holdEnds` (no peer has come yet, so one may be on
+ * its way), the two fds stay open LINGER_MS after the unlink instead, in the background (see lingered()).
  */
-export function releaseOwned(entry: OwnedFifo): boolean {
+export function releaseOwned(entry: OwnedFifo, holdEnds = false): boolean {
   if (!owned.has(entry)) return true;
   if (!stillOurs(entry)) {
-    owned.delete(entry);
+    forget(entry);
     return true;
   }
   const fds: number[] = [];
@@ -77,25 +153,25 @@ export function releaseOwned(entry: OwnedFifo): boolean {
       return false;
     }
     // The path must still name that FIFO right before the unlink, which resolves the path once more
-    if (ends === 'ours' && stillOurs(entry)) unlinkSync(entry.path);
-    owned.delete(entry);
+    if (ends === 'ours' && stillOurs(entry)) {
+      unlinkSync(entry.path);
+      if (holdEnds && fds.length > 0) hold(fds.splice(0), entry.path);
+    }
+    forget(entry);
     return true;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw fromErrno(err, entry.path);
-    owned.delete(entry);
+    forget(entry);
     return true;
   } finally {
-    for (const fd of fds) {
-      try {
-        closeSync(fd);
-      } catch (err) {
-        debug('%s: close(%d) failed: %o', entry.path, fd, err);
-      }
-    }
+    for (const fd of fds) closeQuietly(fd, entry.path);
   }
 }
 
-/** Whether `entry`'s path still names the FIFO this process created (lstat: same dev and ino). */
+/**
+ * Whether `entry`'s path still names the FIFO this process created (lstat: same dev and ino). Exact where its inode is
+ * pinned; elsewhere a FIFO created at the path after ours was removed could get our inode number again.
+ */
 function stillOurs(entry: OwnedFifo): boolean {
   let st;
   try {

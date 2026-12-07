@@ -6,15 +6,17 @@ import * as fs from 'node:fs';
 import * as net from 'node:net';
 import * as path from 'node:path';
 import type { Duplex } from 'node:stream';
+import { inspect } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 // The real module objects (not import-star copies): socket.ts reads their methods live, so mocks on them see every call.
 import netModule = require('node:net');
 import fsModule = require('node:fs');
 import { NamedPipeError } from '../src/errors';
+import { PATH_FD_FLAGS } from '../src/pathfd';
 import { FifoTransport } from '../src/transport/fifo';
 import { createTransport, defaultTransport } from '../src/transport/index';
 import { SocketTransport } from '../src/transport/socket';
-import type { TransportOptions } from '../src/transport/types';
+import type { JoinBy, TransportOptions } from '../src/transport/types';
 import { assertNoLeaks, dirWithMode, isWindows, mockRootOwned, mockUid, runNode, snapshot, socketPath, tmpDir, turns, waitFor, withTimeout } from './helpers';
 
 /** The remedy a join refused over a socket that vanished in a shared directory names (and a tampering refusal does not). */
@@ -40,6 +42,22 @@ const noHalfClose = isWindows && "Windows named pipes have no half-close: a clie
 const noFastPath =
   process.platform !== 'linux' &&
   "the look at the socket file right after the connect is made on Linux only: elsewhere the check after the 'connect' event decides alone";
+/** Skip reason for tests of the join through a pin on the checked socket. */
+const noPin = process.platform !== 'linux' && 'a join pins the socket it checked on Linux only (O_PATH and /proc/self/fd)';
+/** Where a join can reach the socket it checked through a private link to it (macOS's default, possible on Linux). */
+const canLink = process.platform === 'linux' || process.platform === 'darwin';
+/** Skip reason for tests of the join through a private link. */
+const noLink = !canLink && 'a join links to the socket it checked on Linux and macOS only';
+/**
+ * The ways a join can reach the socket it checked here (TransportOptions.joinBy), for tests that run each: through a
+ * pin on it (Linux's default), through a private link to it where the directory allows (macOS's default), or by the
+ * path (elsewhere, and where the other two cannot be had).
+ */
+const JOINS: { by: JoinBy; how: string }[] = [
+  ...(process.platform === 'linux' ? [{ by: 'pin' as const, how: 'joining through a pin on the checked socket (Linux)' }] : []),
+  ...(canLink ? [{ by: 'link' as const, how: 'joining through a private link to the checked socket (macOS)' }] : []),
+  { by: 'path', how: 'joining by the path (as on other systems)' },
+];
 
 function isCode(...codes: string[]) {
   return (e: unknown): boolean => {
@@ -183,9 +201,39 @@ function onCreated(t: TestContext, method: 'createServer' | 'connect', hook: (cr
 }
 
 /** Records every net.connect() from now until the test ends; returns how many went to `p`. */
-function spyConnects(t: TestContext): (p: string) => number {
+/**
+ * How many connections have been attempted so far, to whatever path: a join on Linux connects through
+ * /proc/self/fd/N, not to the pipe's path.
+ */
+function spyConnects(t: TestContext): () => number {
   const spy = t.mock.method(netModule, 'connect');
-  return (p) => spy.mock.calls.filter((c) => (c.arguments[0] as { path?: string } | undefined)?.path === p).length;
+  return () => spy.mock.callCount();
+}
+
+/** The paths net.connect() is asked to connect to from now on, in order. */
+function spyTargets(t: TestContext): string[] {
+  const targets: string[] = [];
+  const realConnect = netModule.connect as (...args: unknown[]) => net.Socket;
+  t.mock.method(netModule, 'connect', function (this: unknown, ...args: unknown[]) {
+    targets.push((args[0] as { path: string }).path);
+    return realConnect.apply(this, args);
+  });
+  return targets;
+}
+
+/**
+ * The fds opened through fs.openSync() from now on that fs.closeSync() has not closed since (a join's pins on
+ * sockets), counted per fd number, as numbers are reused.
+ */
+function spyOpenFds(t: TestContext): () => number[] {
+  const open = t.mock.method(fsModule, 'openSync');
+  const close = t.mock.method(fsModule, 'closeSync');
+  return () => {
+    const count = new Map<number, number>();
+    for (const c of open.mock.calls) if (c.error === undefined) count.set(c.result as number, (count.get(c.result as number) ?? 0) + 1);
+    for (const c of close.mock.calls) count.set(c.arguments[0] as number, (count.get(c.arguments[0] as number) ?? 0) - 1);
+    return [...count].filter(([, n]) => n > 0).map(([fd]) => fd);
+  };
 }
 
 /**
@@ -453,7 +501,7 @@ describe('SocketTransport', () => {
       path.join(dirWithMode(dir, 'theirs', 0o755), 's.sock'),
     ];
     for (const p of paths) await make(t, p).prepare(never());
-    const connectsTo = spyConnects(t);
+    const connects = spyConnects(t);
     const me = process.getuid!();
     mockUid(t, () => me + 1);
     for (const p of paths) {
@@ -467,7 +515,7 @@ describe('SocketTransport', () => {
           return true;
         });
       }
-      assert.equal(connectsTo(p), 0, `${p}: never connected`);
+      assert.equal(connects(), 0, `${p}: never connected`);
       assert.ok(fs.lstatSync(p).isSocket(), `${p}: left alone`);
     }
   });
@@ -480,17 +528,18 @@ describe('SocketTransport', () => {
     const p = path.join(real, 's.sock');
     await make(t, p).prepare(never());
     mockRootOwned(t, [real, link]);
-    const connectsTo = spyConnects(t);
+    const connects = spyConnects(t);
     const me = process.getuid!();
     mockUid(t, () => me + 1); // the socket and the symlink now belong to "another user"; the directory to root
     const join = make(t, p, { create: false });
     await join.prepare(never());
     track(t, await withTimeout(join.nextPeer(never()), SLOW, 'join nextPeer'));
+    const joined = connects();
     const viaLink = path.join(link, 's.sock');
     for (const create of [false, 'auto'] as const) {
       await assert.rejects(make(t, viaLink, { create }).prepare(never()), isCode('ERR_UNSAFE_PIPE'));
     }
-    assert.equal(connectsTo(viaLink), 0, 'never connected through the foreign symlink');
+    assert.equal(connects(), joined, 'never connected through the foreign symlink');
   });
 
   test('Unix only: join refuses what is not a socket (a regular file, a symlink even to a live socket) with ENOTSOCK, without connecting', { skip: noSocketFiles }, async (t) => {
@@ -501,41 +550,54 @@ describe('SocketTransport', () => {
     fs.writeFileSync(file, 'keep me');
     const link = path.join(dir, 'link.sock');
     fs.symlinkSync(live, link);
-    const connectsTo = spyConnects(t);
+    const connects = spyConnects(t);
     for (const p of [file, link]) {
       await assert.rejects(make(t, p, { create: false }).prepare(never()), isCode('ENOTSOCK'));
-      assert.equal(connectsTo(p), 0, `${p}: never connected`);
+      assert.equal(connects(), 0, `${p}: never connected`);
     }
     assert.equal(fs.readFileSync(file, 'utf8'), 'keep me');
   });
 
-  test('Unix only: a socket swapped in between the check and the connect is refused (dev/ino changed) and the connection closed', { skip: noSocketFiles }, async (t) => {
-    const dir = tmpDir(t);
-    const p = path.join(dir, 'checked.sock');
-    const q = path.join(dir, 'swapped.sock');
-    const checked = make(t, p);
-    await checked.prepare(never());
-    const swapped = make(t, q);
-    await swapped.prepare(never());
-    const realConnect = netModule.connect as (...args: unknown[]) => net.Socket;
-    t.mock.method(netModule, 'connect', function (this: unknown, ...args: unknown[]) {
-      fs.renameSync(q, p); // after the check, before the connect: the path now names another socket
-      return realConnect.apply(this, args);
+  for (const { by, how } of JOINS) {
+    const reachesChecked = by !== 'path';
+    test(`Unix only, ${how}: a socket swapped in between the check and the connect, in a sticky directory like /tmp, is ${reachesChecked ? 'never reached: the join connects to the checked socket' : 'refused (dev/ino changed) and the connection closed'}`, { skip: noSocketFiles }, async (t) => {
+      const dir = dirWithMode(tmpDir(t), 'shared', 0o1777);
+      const p = path.join(dir, 'checked.sock');
+      const q = path.join(dir, 'swapped.sock');
+      const checked = make(t, p);
+      await checked.prepare(never());
+      const swapped = make(t, q);
+      await swapped.prepare(never());
+      const realConnect = netModule.connect as (...args: unknown[]) => net.Socket;
+      t.mock.method(netModule, 'connect', function (this: unknown, ...args: unknown[]) {
+        fs.renameSync(q, p); // after the check, before the connect: the path now names another socket
+        return realConnect.apply(this, args);
+      });
+      const join = make(t, p, { create: false, joinBy: by });
+      if (reachesChecked) {
+        await withTimeout(join.prepare(never()), SLOW, 'join prepare');
+        const served = track(t, await withTimeout(checked.nextPeer(never()), SLOW, 'nextPeer on the checked socket'));
+        const client = track(t, await withTimeout(join.nextPeer(never()), SLOW, 'join nextPeer'));
+        const got = drain(client);
+        served.end('from the checked socket');
+        assert.deepEqual(await got, { data: 'from the checked socket', ended: true });
+        return;
+      }
+      await assert.rejects(join.prepare(never()), (e: unknown) => {
+        isCode('ERR_UNSAFE_PIPE')(e);
+        const { message } = e as NamedPipeError;
+        assert.match(message, /changed while connecting \(it is no longer the socket that was checked at that path\)/);
+        // another socket is there: tampering, not the session that started early, so no "where to put it instead"
+        assert.doesNotMatch(message, REMEDY);
+        return true;
+      });
+      // the connection went to the swapped-in socket, and the refused join closed it
+      const reached = await withTimeout(swapped.nextPeer(never()), SLOW, 'nextPeer on the swapped-in socket');
+      assert.equal((await drain(reached)).data, '');
     });
-    await assert.rejects(make(t, p, { create: false }).prepare(never()), (e: unknown) => {
-      isCode('ERR_UNSAFE_PIPE')(e);
-      const { message } = e as NamedPipeError;
-      assert.match(message, /changed while connecting \(it is no longer the socket that was checked at that path\)/);
-      // another socket is there: tampering, not the session that started early, so no "where to put it instead"
-      assert.doesNotMatch(message, REMEDY);
-      return true;
-    });
-    // the connection went to the swapped-in socket, and the refused join closed it
-    const reached = await withTimeout(swapped.nextPeer(never()), SLOW, 'nextPeer on the swapped-in socket');
-    assert.equal((await drain(reached)).data, '');
-  });
+  }
 
-  test('Unix only: net.connect() on a Unix socket path makes its connect(2) call before it returns: the socket file removed right after it returned does not stop the connection (the look at the path right after the connect depends on this)', { skip: noSocketFiles }, async (t) => {
+  test('Unix only: net.connect() on a Unix socket path makes its connect(2) call before it returns: the socket file removed right after it returned does not stop the connection (a join through a pin or a private link, and the look at the path right after the connect, depend on this)', { skip: noSocketFiles }, async (t) => {
     const p = path.join(tmpDir(t), 'pin.sock');
     const server = net.createServer((s) => {
       track(t, s);
@@ -552,16 +614,17 @@ describe('SocketTransport', () => {
   });
 
   // A host that commits to a join at once closes its listener, and libuv then removes the socket file, often
-  // before the joining process sees its connection made (a sender host with data already written does this). The join
-  // looks at the path again right after net.connect() returned, when the connect(2) call has been made: the same socket,
-  // unchanged (dev, ino, link count, owner, ctime), proves the connection reached the socket that was checked, wherever
-  // the socket lives. The listener is left open here, so an accepted connection is served as usual.
+  // before the joining process sees its connection made (a sender host with data already written does this). A Linux
+  // join by the path (no pin or private link to be had) looks at the path again right after net.connect() returned, when
+  // the connect(2) call has been made: the same socket, unchanged (dev, ino, link count, owner, ctime), proves the
+  // connection reached the socket that was checked, wherever the socket lives. The listener is left open here, so an
+  // accepted connection is served as usual.
   for (const [where, mode] of [
     ['a private directory', 0o700],
     ['a directory you own with mode 1777 (sticky, like /tmp: others may create entries)', 0o1777],
     ['a directory you own with mode 0777 (no sticky bit)', 0o777],
   ] as const) {
-    test(`Linux only: a join whose socket is removed once its connection is made (the host committed and closed its listener) is accepted in ${where}: the path named the checked socket right after the connect`, { skip: noFastPath }, async (t) => {
+    test(`Linux only, joining by the path: a join whose socket is removed once its connection is made (the host committed and closed its listener) is accepted in ${where}: the path named the checked socket right after the connect`, { skip: noFastPath }, async (t) => {
       const p = path.join(dirWithMode(tmpDir(t), 'd', mode), 'gone.sock');
       const host = make(t, p);
       await host.prepare(never());
@@ -572,7 +635,7 @@ describe('SocketTransport', () => {
         sock.once('connect', () => fs.unlinkSync(p));
         return sock;
       });
-      const join = make(t, p, { create: false, direction: 'receive' });
+      const join = make(t, p, { create: false, direction: 'receive', joinBy: 'path' });
       await withTimeout(join.prepare(never()), SLOW, 'join prepare');
       const served = track(t, await withTimeout(host.nextPeer(never()), SLOW, 'host nextPeer'));
       const client = track(t, await withTimeout(join.nextPeer(never()), SLOW, 'join nextPeer'));
@@ -583,17 +646,22 @@ describe('SocketTransport', () => {
     });
   }
 
-  // The check after the 'connect' event (everywhere but Linux the only one; on Linux what decides when the
-  // path changed between the connect and the look right after it): the socket is gone by then, as when the host
-  // went away in that very instant. A missing path is accepted only where nobody but you or root can create an entry; a
-  // different socket there is always refused (the swap tests). The sticky bit is not enough: once the socket is gone,
-  // anyone may bind a new one at the free name and remove it again.
-  for (const [where, mode, accepted] of [
+  // The socket is gone in the very instant of the connect, as when the host committed to this connection at once. A
+  // join through a pin reached the checked socket all the same: accepted wherever it lives; so did one through a
+  // private link, which it makes where the directory keeps its entries (sticky). A join by the path decides
+  // by the check after the 'connect' event (on Linux, when the path changed between the connect and the look right
+  // after it): a missing path is accepted only where nobody but you or root can create an entry; a different socket
+  // there is always refused (the swap tests). The sticky bit is not enough: once the socket is gone, anyone may bind a
+  // new one at the free name and remove it again.
+  for (const [where, mode, acceptedByPath] of [
     ['a private directory', 0o700, true],
     ['a directory you own with mode 1777 (sticky, like /tmp: others may create entries)', 0o1777, false],
     ['a directory you own with mode 0777 (no sticky bit)', 0o777, false],
-  ] as const) {
-    test(`Unix only: a join whose socket is removed in the instant of its connect is ${accepted ? 'accepted' : 'refused'} in ${where}`, { skip: noSocketFiles }, async (t) => {
+  ] as const) for (const { by, how } of JOINS) {
+    const sticky = (mode & 0o1000) !== 0;
+    const accepted = by === 'pin' || (by === 'link' && sticky) || acceptedByPath;
+    const note = by === 'link' && !sticky ? ' (where no private link is needed or safe, so it goes by the path)' : '';
+    test(`Unix only, ${how}${note}: a join whose socket is removed in the instant of its connect is ${accepted ? 'accepted' : 'refused'} in ${where}`, { skip: noSocketFiles }, async (t) => {
       const p = path.join(dirWithMode(tmpDir(t), 'd', mode), 'gone.sock');
       const host = make(t, p);
       await host.prepare(never());
@@ -603,7 +671,7 @@ describe('SocketTransport', () => {
         fs.unlinkSync(p); // after the connect(2) call, before net.connect() returns
         return sock;
       });
-      const join = make(t, p, { create: false, direction: 'receive' });
+      const join = make(t, p, { create: false, direction: 'receive', joinBy: by });
       if (accepted) {
         await withTimeout(join.prepare(never()), SLOW, 'join prepare');
         const served = track(t, await withTimeout(host.nextPeer(never()), SLOW, 'host nextPeer'));
@@ -633,7 +701,7 @@ describe('SocketTransport', () => {
     });
   }
 
-  test('Unix only: a join whose socket is gone at the check after the connect, in a directory that cannot be read any more, is refused', { skip: noSocketFiles }, async (t) => {
+  test('Unix only, joining by the path: a join whose socket is gone at the check after the connect, in a directory that cannot be read any more, is refused', { skip: noSocketFiles }, async (t) => {
     const dir = dirWithMode(tmpDir(t), 'd', 0o700);
     const p = path.join(dir, 'gone.sock');
     const host = make(t, p);
@@ -652,7 +720,7 @@ describe('SocketTransport', () => {
       if (connected && args[0] === dir) throw Object.assign(new Error(`EACCES: permission denied, stat '${dir}'`), { code: 'EACCES' });
       return realStat.apply(this, args);
     });
-    await assert.rejects(make(t, p, { create: false, direction: 'receive' }).prepare(never()), (e: unknown) => {
+    await assert.rejects(make(t, p, { create: false, direction: 'receive', joinBy: 'path' }).prepare(never()), (e: unknown) => {
       isCode('ERR_UNSAFE_PIPE')(e);
       const { message } = e as NamedPipeError;
       assert.match(message, /changed while connecting/);
@@ -671,7 +739,7 @@ describe('SocketTransport', () => {
   // for the connect, and the checked one is linked back at once, through a second link made for that. The connection
   // reached the other socket; the look sees the checked socket's dev and ino again, but one more link and a new ctime, so
   // the check after the 'connect' event decides, and by then the path is gone, in a shared directory: refused.
-  test('Linux only: a join is not accepted because the checked socket was linked back at the path right after the connect (its link count and ctime changed): the check after the connect decides', { skip: noFastPath }, async (t) => {
+  test('Linux only, joining by the path: a join is not accepted because the checked socket was linked back at the path right after the connect (its link count and ctime changed): the check after the connect decides', { skip: noFastPath }, async (t) => {
     const dir = dirWithMode(tmpDir(t), 'shared', 0o1777);
     const p = path.join(dir, 'checked.sock');
     const q = path.join(dir, 'other.sock');
@@ -690,7 +758,7 @@ describe('SocketTransport', () => {
       sock.once('connect', () => fs.unlinkSync(p)); // and gone again when the connection is reported
       return sock;
     });
-    await assert.rejects(make(t, p, { create: false, direction: 'receive' }).prepare(never()), (e: unknown) => {
+    await assert.rejects(make(t, p, { create: false, direction: 'receive', joinBy: 'path' }).prepare(never()), (e: unknown) => {
       isCode('ERR_UNSAFE_PIPE')(e);
       assert.match((e as NamedPipeError).message, /disappeared right after connecting/);
       return true;
@@ -698,6 +766,319 @@ describe('SocketTransport', () => {
     // the connection had reached the other socket, and the refused join closed it
     const reached = await withTimeout(other.nextPeer(never()), SLOW, 'nextPeer on the other socket');
     assert.equal((await drain(reached)).data, '');
+  });
+
+  test('Linux only: a join connects through /proc/self/fd to the socket it pinned, and closes the pin right after, as when the check refuses what it pinned (a regular file, a symlink)', { skip: noPin }, async (t) => {
+    const dir = tmpDir(t);
+    const p = path.join(dir, 'pinned.sock');
+    const host = make(t, p);
+    await host.prepare(never());
+    const file = path.join(dir, 'file');
+    fs.writeFileSync(file, '');
+    const link = path.join(dir, 'link.sock');
+    fs.symlinkSync(p, link);
+    const stillOpen = spyOpenFds(t);
+    const connects = t.mock.method(netModule, 'connect');
+    for (const q of [file, link]) {
+      await assert.rejects(make(t, q, { create: false }).prepare(never()), isCode('ENOTSOCK'));
+      assert.deepEqual(stillOpen(), [], `${q}: its pin is closed`);
+    }
+    assert.equal(connects.mock.callCount(), 0, 'nothing was connected to');
+    const join = make(t, p, { create: false });
+    await withTimeout(join.prepare(never()), SLOW, 'join prepare');
+    assert.deepEqual(stillOpen(), [], 'the pin is closed once net.connect() returned');
+    assert.equal(connects.mock.callCount(), 1);
+    assert.match((connects.mock.calls[0].arguments[0] as unknown as { path: string }).path, /^\/proc\/self\/fd\/\d+$/);
+    const served = track(t, await withTimeout(host.nextPeer(never()), SLOW, 'host nextPeer'));
+    const client = track(t, await withTimeout(join.nextPeer(never()), SLOW, 'join nextPeer'));
+    const got = drain(client);
+    served.end('through the pin');
+    assert.deepEqual(await got, { data: 'through the pin', ended: true });
+  });
+
+  type StatFn = (...args: unknown[]) => fs.BigIntStats;
+  for (const [proc, mockProc] of [
+    ['cannot be followed', (_stat: StatFn, args: unknown[]) => {
+      throw Object.assign(new Error(`ENOENT: no such file or directory, stat '${String(args[0])}'`), { code: 'ENOENT' });
+    }],
+    // the directory the test works in: the same device, another inode
+    ['leads to another file', (stat: StatFn, _args: unknown[], base: string) => stat(base, { bigint: true })],
+    ['leads to the same inode number on another device', (stat: StatFn, args: unknown[]) => {
+      const real = stat(args[0], { bigint: true });
+      return Object.assign(Object.create(Object.getPrototypeOf(real) as object) as fs.BigIntStats, real, { dev: real.dev + 1n });
+    }],
+  ] as const) {
+    test(`Linux only: where /proc/self/fd/N ${proc} (no /proc), a join closes its pin and goes through a private link in a sticky directory, else by the path`, { skip: noPin }, async (t) => {
+      const base = tmpDir(t);
+      const realStat = fsModule.statSync as StatFn;
+      t.mock.method(fsModule, 'statSync', function (this: unknown, ...args: unknown[]) {
+        if (String(args[0]).startsWith('/proc/self/fd/')) return mockProc((...a: unknown[]) => realStat.apply(this, a), args, base);
+        return realStat.apply(this, args);
+      });
+      const stillOpen = spyOpenFds(t);
+      const targets: string[] = [];
+      let removeAtConnect: string | undefined;
+      const realConnect = netModule.connect as (...args: unknown[]) => net.Socket;
+      t.mock.method(netModule, 'connect', function (this: unknown, ...args: unknown[]) {
+        targets.push((args[0] as { path: string }).path);
+        const sock = realConnect.apply(this, args);
+        if (removeAtConnect !== undefined) fs.unlinkSync(removeAtConnect);
+        return sock;
+      });
+      for (const [mode, linked] of [[0o1777, true], [0o777, false]] as const) {
+        const dir = dirWithMode(base, mode.toString(8), mode);
+        const p = path.join(dir, 's.sock');
+        await make(t, p).prepare(never());
+        // removed in the instant of the connect: accepted through the link, refused by the path (others may create
+        // entries in both directories)
+        targets.length = 0;
+        removeAtConnect = p;
+        const join = make(t, p, { create: false });
+        if (linked) {
+          await withTimeout(join.prepare(never()), SLOW, 'join prepare');
+          assert.equal(targets.length, 1);
+          assert.match(path.basename(path.dirname(targets[0])), /^\.np-/, 'connected through a private link');
+        } else {
+          await assert.rejects(join.prepare(never()), (e: unknown) => {
+            isCode('ERR_UNSAFE_PIPE')(e);
+            assert.match((e as NamedPipeError).message, /disappeared right after connecting/);
+            return true;
+          });
+          assert.deepEqual(targets, [p], 'connected to the path');
+        }
+        removeAtConnect = undefined;
+        assert.deepEqual(stillOpen(), [], 'the pin is closed');
+        assert.deepEqual(fs.readdirSync(dir), [], 'nothing left behind');
+      }
+    });
+  }
+
+  test('Linux only: where the pin is refused (a sandbox or the kernel refusing O_PATH: EPERM, ENOSYS, EINVAL, EOPNOTSUPP), a join checks the path itself and goes by it; a socket missing at the pin fails as lstat says', { skip: noPin }, async (t) => {
+    const dir = tmpDir(t);
+    const p = path.join(dir, 's.sock');
+    await make(t, p).prepare(never());
+    const realOpen = fsModule.openSync as (...args: unknown[]) => number;
+    let code = 'EPERM';
+    t.mock.method(fsModule, 'openSync', function (this: unknown, ...args: unknown[]) {
+      if (args[0] === p && args[1] === PATH_FD_FLAGS) throw Object.assign(new Error(`${code}: open '${p}'`), { code });
+      return realOpen.apply(this, args);
+    });
+    const targets = spyTargets(t);
+    for (code of ['EPERM', 'ENOSYS', 'EINVAL', 'EOPNOTSUPP']) {
+      targets.length = 0;
+      const join = make(t, p, { create: false });
+      await withTimeout(join.prepare(never()), SLOW, 'join prepare');
+      assert.deepEqual(targets, [p], `${code}: connected to the path`);
+    }
+    const missing = path.join(dir, 'missing.sock');
+    await assert.rejects(make(t, missing, { create: false }).prepare(never()), (e: unknown) => {
+      isCode('ENOENT')(e);
+      assert.equal((e as NamedPipeError).syscall, 'lstat');
+      assert.equal((e as NamedPipeError).message, `lstat ENOENT ${missing}`);
+      return true;
+    });
+  });
+
+  for (const [code, why] of [
+    ['ENOENT', 'moved away'],
+    ['ENOTDIR', 'moved away (a directory on its path swapped for a file)'],
+    ['EACCES', 'out of reach (search permission taken away on a directory of someone else\'s)'],
+    ['ENFILE', 'out of reach (the system\'s file table filled up)'],
+  ] as const) {
+    test(`Linux only: a socket ${why} for the instant of the pin, but there for the check, is pinned again, and the join refused if the pin fails again: it never pushes the join onto the path`, { skip: noPin }, async (t) => {
+      const dir = dirWithMode(tmpDir(t), 'shared', 0o777); // where a join by the path is the weakest
+      const p = path.join(dir, 's.sock');
+      await make(t, p).prepare(never());
+      const realOpen = fsModule.openSync as (...args: unknown[]) => number;
+      let failFor = 0;
+      t.mock.method(fsModule, 'openSync', function (this: unknown, ...args: unknown[]) {
+        if (args[0] === p && args[1] === PATH_FD_FLAGS && failFor > 0) {
+          failFor--;
+          throw Object.assign(new Error(`${code}: open '${p}'`), { code, syscall: 'open', path: p });
+        }
+        return realOpen.apply(this, args);
+      });
+      const stillOpen = spyOpenFds(t);
+      const targets = spyTargets(t);
+      failFor = 1;
+      await withTimeout(make(t, p, { create: false }).prepare(never()), SLOW, 'join prepare');
+      assert.equal(targets.length, 1);
+      assert.match(targets[0], /^\/proc\/self\/fd\/\d+$/, 'connected through the second pin');
+      targets.length = 0;
+      failFor = 2;
+      await assert.rejects(make(t, p, { create: false }).prepare(never()), (e: unknown) => {
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          isCode('ERR_UNSAFE_PIPE')(e);
+          assert.match((e as NamedPipeError).message, /changed while connecting/);
+        } else {
+          isCode(code)(e);
+          assert.equal((e as NamedPipeError).message, `open ${code} ${p}`);
+        }
+        return true;
+      });
+      assert.deepEqual(targets, [], 'never connected');
+      assert.deepEqual(stillOpen(), [], 'no pin left open');
+    });
+  }
+
+  for (const { by, how } of JOINS) {
+    test(`Unix only, ${how}: a join to a socket you may not write to, in a sticky directory like /tmp, fails EACCES, naming the pipe's path`, { skip: noSocketFiles || (isRoot && 'root may connect to any socket') }, async (t) => {
+      const dir = dirWithMode(tmpDir(t), 'shared', 0o1777);
+      const p = path.join(dir, 'read-only.sock');
+      await make(t, p, { mode: 0o400 }).prepare(never());
+      await assert.rejects(make(t, p, { create: false, joinBy: by }).prepare(never()), (e: unknown) => {
+        isCode('EACCES')(e);
+        const err = e as NamedPipeError;
+        assert.equal(err.path, p);
+        assert.equal(err.message, `connect EACCES ${p}`);
+        // so does its cause: not the pin's /proc/self/fd/N, nor the private link that is gone by now
+        const shown = inspect(err, { depth: 5 });
+        assert.doesNotMatch(shown, /\/proc\/self\/fd|\.np-/, shown);
+        assert.ok(shown.includes(p), shown);
+        return true;
+      });
+      assert.deepEqual(fs.readdirSync(dir), ['read-only.sock'], 'nothing left behind');
+    });
+
+    test(`Unix only, ${how}: a join whose net.connect() throws fails naming the pipe's path, and leaves nothing behind`, { skip: noSocketFiles }, async (t) => {
+      const dir = dirWithMode(tmpDir(t), 'shared', 0o1777);
+      const p = path.join(dir, 's.sock');
+      await make(t, p).prepare(never());
+      t.mock.method(netModule, 'connect', (options: { path: string }) => {
+        throw Object.assign(new Error(`connect EINVAL ${options.path}`), { code: 'EINVAL', address: options.path });
+      });
+      const stillOpen = spyOpenFds(t);
+      await assert.rejects(make(t, p, { create: false, joinBy: by }).prepare(never()), (e: unknown) => {
+        isCode('EINVAL')(e);
+        const shown = inspect(e, { depth: 5 });
+        assert.doesNotMatch(shown, /\/proc\/self\/fd|\.np-/, shown);
+        assert.ok(shown.includes(p), shown);
+        return true;
+      });
+      assert.deepEqual(stillOpen(), [], 'no pin left open');
+      assert.deepEqual(fs.readdirSync(dir), ['s.sock'], 'nothing left behind');
+    });
+  }
+
+  test('Unix only (Linux and macOS): a join through a private link connects through a hard link in a directory of its own next to the socket, and leaves nothing behind', { skip: noLink }, async (t) => {
+    const dir = dirWithMode(tmpDir(t), 'shared', 0o1777);
+    const p = path.join(dir, 's.sock');
+    const host = make(t, p);
+    await host.prepare(never());
+    const targets = spyTargets(t);
+    const join = make(t, p, { create: false, joinBy: 'link' });
+    await withTimeout(join.prepare(never()), SLOW, 'join prepare');
+    assert.equal(targets.length, 1);
+    assert.equal(path.dirname(path.dirname(targets[0])), dir, targets[0]);
+    assert.match(path.basename(path.dirname(targets[0])), /^\.np-.{6}$/);
+    assert.deepEqual(fs.readdirSync(dir), ['s.sock'], 'the link and its directory are gone');
+    const served = track(t, await withTimeout(host.nextPeer(never()), SLOW, 'host nextPeer'));
+    const client = track(t, await withTimeout(join.nextPeer(never()), SLOW, 'join nextPeer'));
+    const got = drain(client);
+    served.end('through the link');
+    assert.deepEqual(await got, { data: 'through the link', ended: true });
+  });
+
+  test('Unix only (Linux and macOS): a join through a private link refuses a path that changed between the check and the link (another socket, or a symlink to one, which macOS would follow), without connecting, and leaves nothing behind', { skip: noLink }, async (t) => {
+    const dir = dirWithMode(tmpDir(t), 'shared', 0o1777);
+    const p = path.join(dir, 'checked.sock');
+    const q = path.join(dir, 'other.sock');
+    await make(t, p).prepare(never());
+    await make(t, q).prepare(never());
+    const connects = spyConnects(t);
+    const realLink = fsModule.linkSync as (...args: unknown[]) => void;
+    for (const swap of [
+      () => fs.renameSync(q, p),
+      () => {
+        fs.unlinkSync(p);
+        fs.symlinkSync(q, p);
+      },
+    ]) {
+      let swapped = false;
+      const link = t.mock.method(fsModule, 'linkSync', function (this: unknown, ...args: unknown[]) {
+        if (!swapped) {
+          swapped = true;
+          swap(); // after the check, before the link
+        }
+        return realLink.apply(this, args);
+      });
+      await assert.rejects(make(t, p, { create: false, joinBy: 'link' }).prepare(never()), (e: unknown) => {
+        isCode('ERR_UNSAFE_PIPE')(e);
+        assert.match((e as NamedPipeError).message, /changed while connecting \(it is no longer the socket that was checked at that path\)/);
+        return true;
+      });
+      link.mock.restore();
+      assert.ok(swapped);
+      assert.equal(connects(), 0, 'never connected');
+      assert.deepEqual(fs.readdirSync(dir).filter((name) => name.startsWith('.np-')), [], 'nothing left behind');
+      // for the next round: a fresh pair
+      fs.rmSync(p, { force: true });
+      fs.rmSync(q, { force: true });
+      await make(t, p).prepare(never());
+      await make(t, q).prepare(never());
+    }
+  });
+
+  test('Unix only (Linux and macOS): a join through a private link refuses a link that is not a socket owned by the checked socket\'s owner (the same inode number reused for another file), without connecting, and leaves nothing behind', { skip: noLink }, async (t) => {
+    const dir = dirWithMode(tmpDir(t), 'shared', 0o1777);
+    const p = path.join(dir, 's.sock');
+    await make(t, p).prepare(never());
+    const connects = spyConnects(t);
+    const realLstat = fsModule.lstatSync as (...args: unknown[]) => fs.BigIntStats;
+    for (const [what, change] of [
+      ['another owner', (st: fs.BigIntStats) => Object.assign(st, { uid: st.uid + 1n })],
+      ['not a socket', (st: fs.BigIntStats) => Object.assign(st, { isSocket: () => false })],
+    ] as const) {
+      const lstat = t.mock.method(fsModule, 'lstatSync', function (this: unknown, ...args: unknown[]) {
+        const st = realLstat.apply(this, args);
+        return path.basename(path.dirname(String(args[0]))).startsWith('.np-') ? change(st) : st;
+      });
+      await assert.rejects(make(t, p, { create: false, joinBy: 'link' }).prepare(never()), (e: unknown) => {
+        isCode('ERR_UNSAFE_PIPE')(e);
+        assert.match((e as NamedPipeError).message, /changed while connecting/, what);
+        return true;
+      });
+      assert.ok(lstat.mock.calls.some((c) => String(c.arguments[0]).includes('.np-')), `${what}: the link was looked at`);
+      lstat.mock.restore();
+      assert.equal(connects(), 0, `${what}: never connected`);
+      assert.deepEqual(fs.readdirSync(dir), ['s.sock'], `${what}: nothing left behind`);
+    }
+  });
+
+  test('Unix only (Linux and macOS): a join goes by the path where a private link is not needed (a directory only you can write to), not safe (no sticky bit), or cannot be made (mkdtemp or link fails, or its path would be too long)', { skip: noLink }, async (t) => {
+    const base = tmpDir(t);
+    const max = process.platform === 'linux' ? 108 : 104;
+    // a sticky directory whose path leaves room for the socket's, but not for `/.np-XXXXXX/s`
+    let long = dirWithMode(base, 'l', 0o755);
+    const room = max - 10 - Buffer.byteLength(long) - 1;
+    assert.ok(room > 0, 'the temporary directory leaves room');
+    long = dirWithMode(long, 'x'.repeat(room), 0o1777);
+    const cases: [string, string, () => void][] = [
+      ['a directory only you can write to', dirWithMode(base, 'private', 0o700), () => {}],
+      ['a directory without the sticky bit', dirWithMode(base, 'open', 0o777), () => {}],
+      ['a sticky directory where mkdtemp fails', dirWithMode(base, 'm', 0o1777), () => {
+        t.mock.method(fsModule, 'mkdtempSync', () => {
+          throw Object.assign(new Error('EACCES: permission denied, mkdtemp'), { code: 'EACCES' });
+        });
+      }],
+      ['a sticky directory where link fails', dirWithMode(base, 'k', 0o1777), () => {
+        t.mock.method(fsModule, 'linkSync', () => {
+          throw Object.assign(new Error('EPERM: operation not permitted, link'), { code: 'EPERM' });
+        });
+      }],
+      ['a sticky directory with no room for the link', long, () => {}],
+    ];
+    for (const [where, dir, mock] of cases) {
+      const p = path.join(dir, 's');
+      await make(t, p).prepare(never());
+      mock();
+      const targets = spyTargets(t);
+      const join = make(t, p, { create: false, joinBy: 'link' });
+      await withTimeout(join.prepare(never()), SLOW, `${where}: join prepare`);
+      assert.deepEqual(targets, [p], `${where}: connected to the path`);
+      assert.deepEqual(fs.readdirSync(dir), ['s'], `${where}: nothing left behind`);
+      t.mock.restoreAll();
+    }
   });
 
   test('probe connections before the real peer are each yielded and can be dropped; the next nextPeer yields the real client', async (t) => {

@@ -370,19 +370,24 @@ describe('a peer blocked in open() on a FIFO the endpoint created is released wh
   interface Peer {
     pid: number | undefined;
     exited: Promise<Exit>;
+    /** What it wrote to stderr so far. */
+    stderr(): string;
   }
 
   /** Runs `sh -c script sh fifo` (the FIFO is $1), killed when the test ends. */
   function peer(t: TestContext, script: string, fifo: string): Peer {
-    const child = spawn('sh', ['-c', script, 'sh', fifo], { stdio: 'ignore' });
+    const child = spawn('sh', ['-c', script, 'sh', fifo], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    child.stderr.setEncoding('utf8').on('data', (s: string) => (stderr += s));
     t.after(() => {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     });
     const exited = new Promise<Exit>((resolve, reject) => {
       child.once('error', reject);
-      child.once('exit', (code, signal) => resolve({ code, signal }));
+      // 'close': stderr has been read to the end
+      child.once('close', (code, signal) => resolve({ code, signal }));
     });
-    return { pid: child.pid, exited };
+    return { pid: child.pid, exited, stderr: () => stderr };
   }
 
   /**
@@ -401,6 +406,8 @@ describe('a peer blocked in open() on a FIFO the endpoint created is released wh
   for (const when of ['between two polls (backed off to 50 ms)', 'while it still polls every few ms'] as const) {
     test(`a sender destroyed while \`cat fifo\` is blocked in open(), ${when}: cat reads an empty stream and exits (5 rounds)`, async (t) => {
       const seen: boolean[] = [];
+      // rounds where cat had not reached open() yet when the FIFO was removed: they test nothing, so they are repeated
+      let late = 0;
       for (let i = 0; i < 5; i++) {
         const pipe = pipeFor(t, 'fifo', `p${i}`);
         t.after(() => pipe.destroy());
@@ -409,16 +416,27 @@ describe('a peer blocked in open() on a FIFO the endpoint created is released wh
         const closed = closeOf(s);
         await withTimeout(s.connect(), SLOW, 'connect()');
         if (when.startsWith('between')) await sleep(150);
-        const cat = peer(t, 'exec cat "$1" > /dev/null', pipe.path);
+        const cat = peer(t, ': > "$1.ready"; exec cat "$1" > /dev/null', pipe.path);
         const inOpen = await untilInFifoOpen(cat.pid);
-        if (!inOpen) await sleep(20);
+        if (!inOpen) {
+          // Unseen: once the shell is about to exec cat, give cat a moment to reach open()
+          await waitFor('the shell to start', () => fs.existsSync(`${pipe.path}.ready`));
+          await sleep(10);
+        }
         seen.push(inOpen);
         s.destroy();
         await withTimeout(closed, SLOW, "the sender's 'close'");
         assert.equal(onDisk(pipe.path), false, 'the sender removed its FIFO');
-        assert.deepEqual(await released(cat, `round ${i}: cat`), { code: 0, signal: null }, `round ${i}: cat read an empty stream`);
+        const how = await released(cat, `round ${i}: cat`);
+        if (!inOpen && how.code === 1 && cat.stderr().includes('No such file')) {
+          late++;
+          assert.ok(late <= 20, `cat came too late in ${late} rounds`);
+          i--;
+          continue;
+        }
+        assert.deepEqual(how, { code: 0, signal: null }, `round ${i}: cat read an empty stream (stderr: ${cat.stderr()})`);
       }
-      t.diagnostic(`cat seen blocked in open() before the destroy: ${seen.filter(Boolean).length} of ${seen.length} rounds`);
+      t.diagnostic(`cat seen blocked in open() before the destroy: ${seen.filter(Boolean).length} of ${seen.length} rounds; too late (repeated): ${late}`);
     });
   }
 
@@ -458,19 +476,29 @@ describe('a peer blocked in open() on a FIFO the endpoint created is released wh
       const { createNamedPipe } = require(${index});
       const { spawn } = require('node:child_process');
       const fs = require('node:fs');
+      const seesWchan = fs.existsSync('/proc/self/wchan');
       const inOpen = (pid) => { try { return fs.readFileSync('/proc/' + pid + '/wchan', 'utf8').trim() === 'wait_for_partner'; } catch { return false; } };
       (async () => {
         const pipe = createNamedPipe();
         await pipe.createSender().connect();
         await new Promise((r) => setTimeout(r, 150));
-        const cat = spawn('cat', [pipe.path], { stdio: 'ignore' });
+        // exec: cat keeps the shell's pid
+        const cat = spawn('sh', ['-c', ': > "$1.ready"; exec cat "$1"', 'sh', pipe.path], { stdio: 'ignore' });
         console.log(JSON.stringify({ pid: cat.pid, path: pipe.path }));
-        for (let k = 0; k < 200000 && !inOpen(cat.pid); k++) await new Promise((r) => setImmediate(r));
+        if (seesWchan) {
+          for (let k = 0; k < 200000 && !inOpen(cat.pid); k++) await new Promise((r) => setImmediate(r));
+        } else {
+          // cat cannot be seen in open() here: once the shell is about to exec it, give it a moment to get there
+          while (!fs.existsSync(pipe.path + '.ready')) await new Promise((r) => setTimeout(r, 1));
+          await new Promise((r) => setTimeout(r, 200));
+        }
+        fs.rmSync(pipe.path + '.ready', { force: true });
         process.exit(0); // the exit hook removes the FIFO (after releasing the reader)
       })();
     `);
     assert.equal(r.code, 0, r.stderr);
     const { pid, path: fifo } = JSON.parse(r.stdout.trim()) as { pid: number; path: string };
+    t.after(() => fs.rmSync(`${fifo}.ready`, { force: true })); // the child removes it, unless it failed first
     const alive = (): boolean => {
       try {
         process.kill(pid, 0);

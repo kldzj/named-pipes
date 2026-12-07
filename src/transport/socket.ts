@@ -1,12 +1,13 @@
 import type { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as net from 'node:net';
-import { resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { debug } from '../debug';
 import { NamedPipeError, abortError, fromErrno, peerGone } from '../errors';
-import { changedPipe, currentUid, isTrustedDir, isUnsafePipe, parentDir, unsafePipe, type DirInfo } from './trust';
-import type { CreateMode, Direction, Transport, TransportOptions } from './types';
+import { PATH_FD_FLAGS, PIN_REFUSED, pathFdsWork } from '../pathfd';
+import { changedPipe, currentUid, isTrustedDir, isUnsafePipe, keepsYourEntries, parentDir, unsafePipe, type DirInfo } from './trust';
+import type { CreateMode, Direction, JoinBy, Transport, TransportOptions } from './types';
 
 /** The longest Unix-domain socket path (the size of `sun_path`): 108 bytes on Linux, 104 on macOS and the BSDs. */
 const MAX_UNIX_SOCKET_PATH = process.platform === 'linux' ? 108 : 104;
@@ -22,11 +23,30 @@ export const MAX_HELD = 16;
 
 /**
  * Where net.connect() on a Unix socket path is known to make its connect(2) call before it returns (libuv's
- * uv_pipe_connect2 calls connect() inline and only defers the callback), so a look at the path right after it returned
- * sees the path as it was at the connect. A test pins this ("makes its connect(2) call before it returns"); it has run
- * on Linux only so far, so elsewhere the join relies on the check after the 'connect' event alone.
+ * uv_pipe_connect2 calls connect() inline and only defers the callback): Linux and macOS, where a test pins it ("makes
+ * its connect(2) call before it returns"). A join through a pin or a private link (#target) relies on it: it lets go of
+ * them right after net.connect() returned. Elsewhere a join goes by the path.
  */
-const CONNECTS_SYNCHRONOUSLY = process.platform === 'linux';
+const CONNECTS_SYNCHRONOUSLY = process.platform === 'linux' || process.platform === 'darwin';
+/**
+ * Where a join by the path looks at it again right after net.connect() returned (#stillChecked): Linux, whose file
+ * systems change a socket file's ctime when it is linked or renamed, which that look relies on.
+ */
+const LOOKS_RIGHT_AFTER = process.platform === 'linux';
+/** How a join reaches the socket it checked, unless told otherwise (TransportOptions.joinBy; see #target). */
+const DEFAULT_JOIN_BY: JoinBy = process.platform === 'linux' ? 'pin' : process.platform === 'darwin' ? 'link' : 'path';
+/** The bytes a private link (#linked) adds to its directory's path: `/.np-XXXXXX/s`. */
+const PRIVATE_LINK_BYTES = '/.np-XXXXXX/s'.length;
+
+/** Unix join: the socket a join connects to, as checked, and how it reaches exactly that one (#target). */
+interface Target {
+  /** What the trust check saw (with ctime in nanoseconds), for #stillChecked() and #verifyConnected(). */
+  readonly checked: fs.BigIntStats;
+  /** A path that leads to the checked socket whatever happens at the pipe's path meanwhile: a pin or a private link. */
+  readonly via?: string;
+  /** Lets go of what `via` needs; called right after net.connect() returned. */
+  readonly done?: () => void;
+}
 
 function throwIfAborted(signal: AbortSignal): void {
   if (signal.aborted) throw abortError(signal.reason);
@@ -63,12 +83,11 @@ function replacedBeforeMode(path: string): NamedPipeError {
 }
 
 /**
- * Unix join: the socket was gone right after the connection was made, in a directory where that cannot be trusted
- * (#verifyConnected). Usually harmless: a host that starts its session at once (a sender with data waiting) closes its
- * listener, which removes the socket file (on Linux the look right after the connect makes this rare: this
- * process was then held up between its connect(2) and that look long enough for the host to commit; retrying
- * cannot help, the host has committed to this connection). But where other users can create entries, one of them
- * could have put a socket of their own there and removed it again, so the join is refused. Same code and opening
+ * Unix join by the path (#target: no pin or private link could be had): the socket was gone right after the connection
+ * was made, in a directory where that cannot be trusted (#verifyConnected). Usually harmless: a host
+ * that starts its session at once (a sender with data waiting) closes its listener, which removes the socket file
+ * (retrying cannot help, the host has committed to this connection). But where other users can create entries, one of
+ * them could have put a socket of their own there and removed it again, so the join is refused. Same code and opening
  * words as the tampering refusal (changedPipe), plus what to do instead. `dirChecked`: false if the directory could
  * not be read.
  */
@@ -81,6 +100,46 @@ function vanishedSocket(path: string, dirChecked: boolean): NamedPipeError {
       `(for example one made with fs.mkdtempSync()), or let the receiving side host the pipe (create: true).`,
     { code: 'ERR_UNSAFE_PIPE', path },
   );
+}
+
+function closeQuietly(fd: number, path: string): void {
+  try {
+    fs.closeSync(fd);
+  } catch (err) {
+    debug('%s: close(%d) failed: %o', path, fd, err);
+  }
+}
+
+/**
+ * `err` from a connection made through `via` (a pin or a private link, #target), changed in place to name `path`, the
+ * pipe's path, instead: `via` means nothing to the user, and a private link is gone by the time anyone reads it.
+ */
+function renamed(err: unknown, via: string, path: string): unknown {
+  if (typeof err !== 'object' || err === null) return err;
+  const e = err as NodeJS.ErrnoException & { address?: unknown };
+  try {
+    if (e.address === via) e.address = path;
+    if (e.path === via) e.path = path;
+    if (typeof e.message === 'string') e.message = e.message.split(via).join(path);
+    if (typeof e.stack === 'string') e.stack = e.stack.split(via).join(path);
+  } catch {
+    // a frozen error stays as it is
+  }
+  return err;
+}
+
+/** Removes a private link (#linked) to the socket at `path`, if it was made, and then its directory. */
+function removeLink(link: string, path: string): void {
+  try {
+    fs.unlinkSync(link);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') debug('%s: could not remove %s: %o', path, link, err);
+  }
+  try {
+    fs.rmdirSync(dirname(link));
+  } catch (err) {
+    debug('%s: could not remove %s: %o', path, dirname(link), err);
+  }
 }
 
 function notASocket(path: string): NamedPipeError {
@@ -152,8 +211,9 @@ interface Waiter {
  *
  * Unix join (also `'auto'` after EADDRINUSE) applies the FIFO trust rule to the socket file: the path must be a
  * socket, not a symlink, and not one another user may have planted (another user's socket only in a directory that only
- * you or root can write to); right after net.connect() returned it must still be that socket, unchanged (Linux),
- * else after the 'connect' event the same inode. Windows has no counterpart.
+ * you or root can write to). It then connects to exactly that socket, through a pin on it (Linux) or a private link to
+ * it (macOS; Linux without /proc), or else by the path, checked again after the connect (#target). Windows has no
+ * counterpart.
  *
  * A host for a sender (`direction` `'send'`) reads and discards what each connection sends from the moment it accepts
  * it, and keeps it half-open (`allowHalfOpen`): a sender has no use for what its reader sends, and so a queued
@@ -190,6 +250,8 @@ export class SocketTransport implements Transport {
   #clientTaken = false;
   /** Join: the first error the connection had, if it failed before nextPeer() took it. */
   #clientError: unknown;
+  /** Join: how it reaches the socket it checked (#target). */
+  readonly #joinBy: JoinBy;
 
   constructor(opts: TransportOptions) {
     // Normalised once: every check, listen, connect and the cleanup use this string, so a relative path cannot
@@ -200,6 +262,7 @@ export class SocketTransport implements Transport {
     this.#create = opts.create;
     this.#direction = opts.direction;
     this.#makeRoom = opts.makeRoom;
+    this.#joinBy = opts.joinBy ?? DEFAULT_JOIN_BY;
     this.#hosting = opts.create !== false;
   }
 
@@ -360,19 +423,27 @@ export class SocketTransport implements Transport {
     throwIfAborted(s);
     const path = this.#path;
     // Windows pipe names are not files: nothing to check (squatting cannot be detected without native code).
-    const checked = process.platform === 'win32' ? undefined : this.#checkSocket();
+    const target = process.platform === 'win32' ? undefined : this.#target();
+    const via = target?.via;
     let sock: net.Socket;
     try {
       // The object form: a path string that looks like a number would be taken as a TCP port.
-      sock = net.connect({ path });
+      sock = net.connect({ path: via ?? path });
     } catch (err) {
-      throw socketError(err, path);
+      throw socketError(via === undefined ? err : renamed(err, via, path), path);
+    } finally {
+      // net.connect() has made its connect(2) call (CONNECTS_SYNCHRONOUSLY): the pin or link has done its job.
+      target?.done?.();
     }
     // Checked first thing after net.connect() returned, with nothing in between that could yield (#stillChecked).
-    const reached = checked !== undefined && CONNECTS_SYNCHRONOUSLY && this.#stillChecked(checked);
+    const reached =
+      target !== undefined &&
+      (target.via !== undefined || (LOOKS_RIGHT_AFTER && this.#stillChecked(target.checked)));
     // Paused before it connects: it reads nothing (no data, no EOF) until nextPeer() hands it out.
     sock.pause();
     sock.on('error', (err) => {
+      // first 'error' listener, so before settle()'s: the cause it keeps names the pipe's path
+      if (via !== undefined) renamed(err, via, path);
       debug('%s: client connection error: %o', path, err);
       this.#clientError ??= err;
     }); // permanent
@@ -381,21 +452,160 @@ export class SocketTransport implements Transport {
     // Its events are emitted asynchronously, so the listeners settle() adds now miss nothing.
     await settle(sock, 'connect', s, path, () => {});
     // Throwing makes prepare() release, which destroys the connection.
-    if (checked !== undefined && !reached) this.#verifyConnected(checked);
+    if (target !== undefined && !reached) this.#verifyConnected(target.checked);
     debug('%s: connected', path);
+  }
+
+  /**
+   * Unix join, before connecting: checks the socket at the path (#checkSocket) and, as `joinBy` says, finds a way to
+   * connect to exactly that socket: a pin on it (#pinned, Linux) or else a private link to it (#linked: macOS, Linux
+   * without /proc). Either reaches the checked socket whatever happens at the pipe's path meanwhile: the host removing
+   * its socket file as it commits to this connection (it closes its listener, and libuv removes the file), or someone
+   * swapping in a socket of their own. So nothing is looked at after the connect, and no timing is involved. Without
+   * either, the join goes by the path, and the connection is checked after the fact (#stillChecked, #verifyConnected).
+   */
+  #target(): Target {
+    const pinned = this.#joinBy === 'pin' ? this.#pinned() : undefined;
+    if (pinned?.via !== undefined) return pinned;
+    // a pin that /proc/self/fd does not lead to (no /proc) still made the check
+    const checked = pinned?.checked ?? this.#checkSocket();
+    return (this.#joinBy === 'path' ? undefined : this.#linked(checked)) ?? { checked };
+  }
+
+  /**
+   * Join, before connecting (Linux): pins the file at the path with an O_PATH fd (a symlink is pinned as the symlink,
+   * so it is never followed), makes the trust check (#checkSocket) on the pinned file itself, and returns it with
+   * `/proc/self/fd/N`, a path that leads to exactly that file. The caller closes the pin right after net.connect()
+   * returned (`done`).
+   *
+   * Undefined where the socket cannot be pinned (no O_PATH, or a sandbox refuses the open: PIN_REFUSED): the caller
+   * then checks the path itself. If the pinned file passes the check but /proc/self/fd/N does not lead to it (no /proc
+   * mounted), the pin is closed and only the check is returned: the join then tries a private link, or goes by the
+   * path, and that check stands in for the look at the path. Rejects like #checkSocket().
+   *
+   * Any other failed open (ENOENT, EACCES, ENFILE, ...) is something others can bring about for an instant (moving the
+   * socket away, taking away search permission on a directory of theirs, filling the system's file table), and it must
+   * not push this join onto the path and its weaker re-check. So the path is looked at (#checkSocket), which rejects
+   * with the path's own error, and if it passes, the socket is pinned again, once; a second failure refuses the join
+   * (changedPipe if the socket went missing again, else the open's error).
+   */
+  #pinned(retried = false): Target | undefined {
+    // pathFdsWork() not knowing yet (out of fds, ...) is no reason to go by the path either: the open below tells
+    if (!CONNECTS_SYNCHRONOUSLY || pathFdsWork() === false) return undefined;
+    const path = this.#path;
+    let pin: number;
+    try {
+      pin = fs.openSync(path, PATH_FD_FLAGS);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== undefined && PIN_REFUSED.has(code)) {
+        debug('%s: cannot pin it (%o); checking the path', path, err);
+        return undefined;
+      }
+      this.#checkSocket();
+      debug('%s: the pin failed (%o), but the check passed', path, err);
+      if (!retried) return this.#pinned(true);
+      throw code === 'ENOENT' || code === 'ENOTDIR' ? changedPipe(path, 'socket', 'connecting') : socketError(err, path);
+    }
+    let kept = false;
+    try {
+      let checked: fs.BigIntStats;
+      try {
+        checked = fs.fstatSync(pin, { bigint: true });
+      } catch (err) {
+        throw socketError(err, path);
+      }
+      this.#checkSocket(checked);
+      const via = `/proc/self/fd/${pin}`;
+      let reached: fs.BigIntStats | undefined;
+      try {
+        reached = fs.statSync(via, { bigint: true });
+      } catch (err) {
+        debug('%s: %s cannot be followed: %o', path, via, err);
+      }
+      if (reached === undefined || reached.dev !== checked.dev || reached.ino !== checked.ino) {
+        debug('%s: /proc/self/fd does not lead to the pinned socket here', path);
+        return { checked };
+      }
+      kept = true;
+      return { checked, via, done: () => closeQuietly(pin, path) };
+    } finally {
+      if (!kept) closeQuietly(pin, path);
+    }
+  }
+
+  /**
+   * Join, before connecting, where the socket cannot be pinned (macOS; Linux without /proc), once the path passed the
+   * check: a hard link to the checked socket, made in a directory of this process's own. The link must be on the
+   * socket's file system, so that directory is made next to the socket (mkdtemp, `.np-XXXXXX`, mode 0700), which is safe
+   * only where nobody else can rename or remove it or what is in it (keepsYourEntries: a sticky directory such as
+   * /tmp). The path may have changed since the check, and macOS's link() follows a symlink, so the link counts only if
+   * it is the checked socket (a socket with the same dev, ino and owner); anything else is refused (changedPipe). The
+   * caller removes the link and its directory right after net.connect() returned (`done`); a process killed in that
+   * instant leaves them behind.
+   *
+   * Undefined where it is not needed or cannot be made: in a directory where nobody but you or root can create an entry
+   * (a socket gone after the connect is accepted there anyway), in one that does not keep your entries (no sticky bit),
+   * where the link's path would be too long for a socket path, or where mkdtemp or link fails (no write access, no hard
+   * links on that file system, the socket gone): the join then goes by the path.
+   */
+  #linked(checked: fs.BigIntStats): Target | undefined {
+    if (!CONNECTS_SYNCHRONOUSLY) return undefined;
+    const path = this.#path;
+    let dir: DirInfo;
+    try {
+      dir = parentDir(path);
+    } catch {
+      return undefined;
+    }
+    const uid = currentUid();
+    if (isTrustedDir(dir, uid) || !keepsYourEntries(dir, uid)) return undefined;
+    const parent = dirname(path);
+    if (Buffer.byteLength(parent) + PRIVATE_LINK_BYTES > MAX_UNIX_SOCKET_PATH) return undefined;
+    let via: string;
+    try {
+      via = join(fs.mkdtempSync(join(parent, '.np-')), 's');
+    } catch (err) {
+      debug('%s: cannot make a private directory next to it (%o); connecting to the path', path, err);
+      return undefined;
+    }
+    let kept = false;
+    try {
+      try {
+        fs.linkSync(path, via);
+      } catch (err) {
+        debug('%s: cannot link to it (%o); connecting to the path', path, err);
+        return undefined;
+      }
+      let linked: fs.BigIntStats;
+      try {
+        linked = fs.lstatSync(via, { bigint: true });
+      } catch (err) {
+        debug('%s: cannot look at %s (%o); connecting to the path', path, via, err);
+        return undefined;
+      }
+      const same =
+        linked.isSocket() && linked.dev === checked.dev && linked.ino === checked.ino && linked.uid === checked.uid;
+      if (!same) throw changedPipe(path, 'socket', 'connecting');
+      kept = true;
+      return { checked, via, done: () => removeLink(via, path) };
+    } finally {
+      if (!kept) removeLink(via, path);
+    }
   }
 
   /**
    * Unix join, before connecting (the FIFO trust rule): the path itself must be a socket (a symlink is not
    * followed: it could lead anywhere), and not one another user may have planted: another user's socket is accepted
-   * only in a directory that only you or root can write to. Returns what lstat saw (with ctime in nanoseconds), for
-   * #stillChecked() and #verifyConnected().
+   * only in a directory that only you or root can write to. Checks `st`, what #pinned() saw of the pinned file, or else
+   * what lstat sees at the path now. Returns what it checked (with ctime in nanoseconds), for #stillChecked() and
+   * #verifyConnected().
    */
-  #checkSocket(): fs.BigIntStats {
+  #checkSocket(given?: fs.BigIntStats): fs.BigIntStats {
     const path = this.#path;
     let st: fs.BigIntStats;
     try {
-      st = fs.lstatSync(path, { bigint: true });
+      st = given ?? fs.lstatSync(path, { bigint: true });
     } catch (err) {
       throw socketError(err, path);
     }
@@ -405,14 +615,17 @@ export class SocketTransport implements Transport {
   }
 
   /**
-   * Unix join right after net.connect() returned (Linux, see CONNECTS_SYNCHRONOUSLY): whether the path still names
-   * the very socket that was checked, unchanged: same dev, ino, link count, owner and ctime (in nanoseconds). Then the
-   * connection reached that socket, and the check after the 'connect' event (#verifyConnected) is not needed: libuv makes
-   * the connect(2) call inside net.connect(), so the path was looked up between the check and this look, and the checked
-   * inode cannot leave the path and come back meanwhile without its link count or ctime changing (link() changes both, a
-   * rename the ctime), and in a sticky directory such as /tmp nobody else can rename or remove it at all. Anything else
-   * (a different inode, changed metadata, the path gone, an lstat error) is false: #verifyConnected() decides, as without
-   * this look. Never throws: the socket must be parked first, so release() can destroy it.
+   * Unix join by the path, right after net.connect() returned (Linux, see LOOKS_RIGHT_AFTER; a join goes by the path
+   * there only where it neither pinned the socket nor linked to it, #target): whether the path still names the very
+   * socket that was checked, unchanged: same dev, ino, link count, owner and ctime (in nanoseconds). Then the
+   * connection reached that socket, and the check after the 'connect' event (#verifyConnected) is not needed: libuv
+   * makes the connect(2) call inside net.connect(), so the path was looked up between the check and this look, and the
+   * checked inode cannot leave the path and come back meanwhile without its link count or ctime changing (link()
+   * changes both, a rename the ctime), unless all of it happens within one tick of the clock the ctime is taken from:
+   * the same swap-and-back race #verifyConnected() leaves. In a sticky directory such as /tmp nobody else can rename or
+   * remove it at all. Anything else (a different inode, changed metadata, the path gone, an lstat error) is false:
+   * #verifyConnected() decides, as without this look. Never throws: the socket must be parked first, so release() can
+   * destroy it.
    *
    * This takes the usual case out of #verifyConnected()'s refusal of a socket that is gone: a host with data waiting
    * commits to the connection at once and closes its listener, which removes the socket file, usually before the
@@ -439,24 +652,24 @@ export class SocketTransport implements Transport {
   }
 
   /**
-   * Unix join, after the 'connect' event, when #stillChecked() could not show that the connection reached the checked
-   * socket (everywhere but Linux, always): the path must still name the very socket that was checked (lstat: same
-   * dev/ino), else the connection may have reached one swapped in after the check. Residual race: connect() and the two
-   * lstat calls each look the path up on their own, and a connected Unix socket does not tell which inode it reached, so
-   * a swap to another socket and back between the check and this re-check goes unnoticed. That takes someone who can
-   * rename entries in the directory: for another user's socket, only you or root (the directory is trusted); for your
-   * own, a user who can write to a directory without the sticky bit.
+   * Unix join by the path, after the 'connect' event, when #stillChecked() could not show that the connection reached
+   * the checked socket (everywhere but Linux it never looks): the path must still name the very socket that was checked
+   * (lstat: same dev/ino), else the connection may have reached one swapped in after the check. Residual race:
+   * connect() and the two lstat calls each look the path up on their own, and a connected Unix socket does not tell
+   * which inode it reached, so a swap to another socket and back between the check and this re-check goes unnoticed.
+   * That takes someone who can rename entries in the directory: for another user's socket, only you or root (the
+   * directory is trusted); for your own, a user who can write to a directory without the sticky bit.
    *
-   * A path that is gone is the normal case when the host committed to this connection at once:
-   * committing closes its listener, and libuv removes a listening socket's file when it closes it (a sender host that
-   * has data waiting does this as soon as it accepts). It is accepted only where nobody but you or root can create an
-   * entry (isTrustedDir, on a fresh read of the directory): then the connection can only have reached the socket that
-   * was checked, or one you or root put there. Anywhere else it is refused, as is a directory that cannot be read now.
-   * A sticky directory such as /tmp is not enough: the sticky bit stops others removing your socket, but once your host
-   * has removed it (committing to another client between the check and the connect), anyone may bind a socket at the
-   * free name, take this connection and remove their socket before this re-check. A socket swapped in and still there
-   * is caught by dev/ino everywhere. A refused missing path gets its own message (vanishedSocket): it is almost always
-   * that early session, so it says where to put the socket instead; a different socket there keeps the tampering one.
+   * A path that is gone is the normal case when the host committed to this connection at once: committing closes its
+   * listener, and libuv removes a listening socket's file when it closes it (a sender host that has data waiting does
+   * this as soon as it accepts). It is accepted only where nobody but you or root can create an entry (isTrustedDir, on
+   * a fresh read of the directory): then the connection can only have reached the socket that was checked, or one you
+   * or root put there. Anywhere else it is refused, as is a directory that cannot be read now. A sticky directory such
+   * as /tmp is not enough: the sticky bit stops others removing your socket, but once your host has removed it
+   * (committing to another client between the check and the connect), anyone may bind a socket at the free name, take
+   * this connection and remove their socket before this re-check. A socket swapped in and still there is caught by
+   * dev/ino everywhere. A refused missing path gets its own message (vanishedSocket): it is almost always that early
+   * session, so it says where to put the socket instead; a different socket there keeps the tampering one.
    */
   #verifyConnected(checked: fs.BigIntStats): void {
     const path = this.#path;
