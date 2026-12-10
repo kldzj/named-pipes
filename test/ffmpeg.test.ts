@@ -37,6 +37,7 @@ import {
   inFifoOpen,
   isWindows,
   pipeFor,
+  processWatch,
   seesFifoOpen,
   snapshot,
   tmpDir,
@@ -227,26 +228,6 @@ function assertSameBytes(got: Buffer, expected: Buffer, what: string): void {
     got.equals(expected),
     `${what}: ${got.length} bytes (sha256 ${sha256(got)}), expected ${expected.length} bytes (sha256 ${sha256(expected)})`,
   );
-}
-
-/**
- * Collects what must never happen in these tests: an unhandled rejection, a rejection handled too late, a warning.
- * Returns the assertion for the end of the test.
- */
-function processWatch(t: TestContext): () => void {
-  const seen: string[] = [];
-  const onUnhandled = (reason: unknown): void => void seen.push(`unhandledRejection: ${String(reason)}`);
-  const onHandledLate = (): void => void seen.push('rejectionHandled: a rejection was handled late');
-  const onWarning = (warning: Error): void => void seen.push(`warning: ${warning.name}: ${warning.message}`);
-  process.on('unhandledRejection', onUnhandled);
-  process.on('rejectionHandled', onHandledLate);
-  process.on('warning', onWarning);
-  t.after(() => {
-    process.off('unhandledRejection', onUnhandled);
-    process.off('rejectionHandled', onHandledLate);
-    process.off('warning', onWarning);
-  });
-  return () => assert.deepEqual(seen, [], 'no unhandled rejection, late-handled rejection or warning');
 }
 
 /**

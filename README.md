@@ -1,18 +1,21 @@
 # @kldzj/named-pipes
 
-Stream bytes between Node.js and another process, such as ffmpeg, a shell command or another Node process, through a
-named pipe: a FIFO on Linux and macOS, a named pipe on Windows. The writing end is a standard `Writable` and the reading
-end a standard `Readable`, so `pipeline()`, backpressure, end-of-stream and errors work the way they do for any Node
-stream.
+Stream bytes between Node.js and another process, such as a shell command, a second Node process or ffmpeg, through a
+named pipe (a FIFO on Linux and macOS, a named pipe on Windows). The writing end is a standard `Writable` and the
+reading end a standard `Readable`, so `pipeline()`, backpressure, end-of-stream and errors work the way they do for any
+Node stream.
 
 Why a named pipe? A tool's stdin and stdout give you one input and one output. A named pipe is a path, so a tool can
 take as many as it needs, such as raw video on one pipe and raw audio on another, and any program that can open a file
-can use one, even a program you did not start yourself.
+can use one, even a program you did not start yourself. A Unix socket has a path too, but programs such as `cat` and
+`sort` fail to open one. When both ends are your own code and you need two-way traffic or several clients, Node's `net`
+module is the simpler choice.
 
 Node.js 22 or later · no dependencies · TypeScript types included · Linux, macOS and Windows ([platform notes](#platform-notes))
 
 - [Install](#install)
 - [Quick start](#quick-start)
+- [Recipes](#recipes)
 - [ffmpeg recipes](#ffmpeg-recipes)
 - [How it works](#how-it-works)
 - [API](#api)
@@ -52,9 +55,132 @@ console.log(received); // hello world
 The examples are TypeScript, written as ES modules with top-level `await`. For JavaScript, drop the type annotations;
 for CommonJS, use `require()` and wrap the code in an `async` function.
 
+## Recipes
+
+### Node → Node: two processes that start in either order
+
+Two processes started separately, such as two services or programs in two terminals, share no stdin or stdout. When
+data flows one way between them, a named pipe fits better than a `net` connection, because a `net` client that starts
+before its server fails to connect. With `create: 'auto'` on both ends, either process can start first
+([Who creates the pipe](#who-creates-the-pipe-create)).
+
+The producer writes three events, one JSON document per line, because a pipe has no message boundaries:
+
+```ts
+import { pipeline } from 'node:stream/promises';
+import { createNamedPipe } from '@kldzj/named-pipes';
+
+const events = [{ type: 'started' }, { type: 'progress', percent: 50 }, { type: 'done' }];
+
+const pipe = createNamedPipe('my-app-events');                          // the same name in both processes
+try {
+  const sender = await pipe.createSender({ create: 'auto' }).connect(); // creates the pipe, or joins the consumer's
+  await pipeline(events.map((event) => JSON.stringify(event) + '\n'), sender);
+} finally {
+  await pipe.destroy();
+}
+```
+
+The consumer prints each event as it arrives:
+
+```ts
+import { createInterface } from 'node:readline';
+import { createNamedPipe } from '@kldzj/named-pipes';
+
+const pipe = createNamedPipe('my-app-events');
+try {
+  const receiver = await pipe.createReceiver({ create: 'auto' }).connect(); // creates the pipe, or joins the producer's
+  for await (const line of createInterface({ input: receiver })) console.log(JSON.parse(line));
+} finally {
+  await pipe.destroy();
+}
+```
+
+The consumer prints each event and exits at end-of-stream, after the producer has closed its end. The producer exits
+when its stream finishes. On Linux and macOS that happens once the OS has taken the events, which can be before the
+consumer has read them; on Windows it happens once the consumer has read them ([Platform notes](#platform-notes)). The
+recipe runs unchanged on all three.
+
+On Linux and macOS, both processes must run as the same user ([Security](#security)) and resolve the same path. A
+plain name such as `'my-app-events'` is a file in `os.tmpdir()`, so processes with different temp folders (another
+`TMPDIR`, a systemd service with `PrivateTmp=`, a container) each create a pipe of their own and wait forever. Give
+them the same absolute path instead, in a folder that both can reach and only your user can write to.
+
+### Node → diff: compare two texts
+
+`diff` compares two files, and stdin can stand in for only one of them. Node writes both texts into pipes and `diff`
+reads them by path, so neither has to be saved to a file first:
+
+```ts
+import { spawn, type ChildProcess } from 'node:child_process';
+import { text } from 'node:stream/consumers';
+import { pipeline } from 'node:stream/promises';
+import { createNamedPipe } from '@kldzj/named-pipes';
+
+// diff exits 0 when the texts are the same, 1 when they differ and 2 on trouble
+const exitOk = (child: ChildProcess) =>
+  new Promise<void>((resolve, reject) => {
+    child.once('error', reject);
+    child.once('exit', (code, signal) => (code === 0 || code === 1 ? resolve() : reject(new Error(`diff exited (${code ?? signal})`))));
+  });
+
+// Your texts: any Iterable, AsyncIterable or Readable of strings or Buffers
+const before = ['host = localhost\n', 'port = 8080\n'];
+const after = ['host = localhost\n', 'port = 8443\n', 'tls = on\n'];
+
+const a = createNamedPipe();
+const b = createNamedPipe();
+try {
+  const [senderA, senderB] = await Promise.all([a.createSender().connect(), b.createSender().connect()]);
+  const diff = spawn('diff', ['-u', '--label', 'before', '--label', 'after', a.path, b.path], { stdio: ['ignore', 'pipe', 'inherit'] });
+  // diff can exit without opening a pipe (with --version, for example): fail the senders instead of waiting
+  diff.once('exit', (code, signal) => {
+    for (const s of [senderA, senderB]) if (!s.writableFinished) s.destroy(new Error(`diff exited (${code ?? signal})`));
+  });
+  const [, , patch] = await Promise.all([pipeline(before, senderA), pipeline(after, senderB), text(diff.stdout), exitOk(diff)]);
+  process.stdout.write(patch);
+} finally {
+  await Promise.all([a.destroy(), b.destroy()]);
+}
+```
+
+It prints:
+
+```diff
+--- before
++++ after
+@@ -1,2 +1,3 @@
+ host = localhost
+-port = 8080
++port = 8443
++tls = on
+```
+
+Windows has no `diff`, so this recipe is for Linux and macOS.
+
+### What each part is for
+
+The diff recipe and the [ffmpeg recipes](#ffmpeg-recipes) start the program they talk to, and share these parts.
+
+- `connect()` comes before `spawn()`, so that the pipe exists when the program opens its path. `connect()` does not
+  wait for the program; a sender buffers writes until the program opens its end.
+- `exitOk()` tells a crash from a normal finish. When a program crashes, its output simply ends, as it does when the
+  program finishes, so only the exit code tells them apart. `exitOk()` also rejects when the program cannot start
+  (`ENOENT` when it is not installed). Create it right after `spawn()`, with no `await` in between, because `'exit'`
+  is not replayed to listeners added later.
+- The guard on `'exit'` is for recipes in which Node writes to the program. If the program exits successfully without
+  ever opening the pipe (for example with `--version`), the sender would wait for a reader forever; the guard fails it
+  instead.
+- The `finally` destroys the endpoints and removes the pipes whatever goes wrong, even when `spawn()` throws. Without
+  it, an endpoint still waiting for its peer would keep your process alive.
+- In `stdio`, `'inherit'` sends the program's messages to your stderr. An output left at spawn's default, `'pipe'`,
+  has to be read, as the diff recipe reads diff's output with `text()`; otherwise the program blocks once that buffer
+  is full, and the transfer stalls.
+
 ## ffmpeg recipes
 
 Each recipe is complete: copy it, replace the frames or the output file, and run it.
+[What each part is for](#what-each-part-is-for) explains the parts they share with the diff recipe.
 
 ### Node → ffmpeg: feed it raw frames
 
@@ -112,27 +238,12 @@ try {
 }
 ```
 
-The file stream stands in for whatever consumes the data: an HTTP response, a parser, an upload. By default the
-receiver joins an existing pipe; here it must create it (`create: true`), because ffmpeg only opens paths.
+The file stream stands in for whatever consumes the data, such as an HTTP response, a parser or an upload. By default
+the receiver joins an existing pipe; here it must create it (`create: true`), because ffmpeg only opens paths.
 
-### What each part is for
-
-- **`connect()` before `spawn()`.** `connect()` resolves as soon as ffmpeg *can* open the pipe; it does not wait for
-  ffmpeg. Writes are buffered until ffmpeg opens its end.
-- **`exitOk(ff)`: the exit code catches crashes.** When ffmpeg crashes, the pipe simply ends, which looks exactly like a
-  normal finish; only the exit code tells them apart. It also rejects when ffmpeg cannot start (not installed:
-  `ENOENT`). Create it right after `spawn()`, with no `await` in between: `'exit'` is not replayed to listeners added
-  later.
-- **The `'exit'` guard (Node → ffmpeg only).** If ffmpeg exits 0 without ever opening the pipe (for example with
-  `-version`), the sender would wait for a reader forever; the guard fails it instead.
-- **`try { … } finally { await pipe.destroy(); }`: cleanup.** Whatever goes wrong, even a `spawn()` that throws, the
-  `finally` destroys the endpoint and removes the pipe; without it, an endpoint still waiting for its peer would keep
-  your process alive.
-- **`stdio: ['ignore', 'ignore', 'inherit']`.** ffmpeg's messages go to your stderr. Never leave spawn's default
-  `'pipe'` unread: ffmpeg blocks once that buffer is full, and the transfer stalls.
-- **`-nostdin -y`.** Without `-nostdin`, ffmpeg reads keyboard commands from stdin. Without `-y`, ffmpeg asks before
-  overwriting an existing output (an `out.mp4` from an earlier run; in ffmpeg → Node the pipe, which always exists),
-  then exits or hangs. `-loglevel error` keeps it quiet except for errors.
+Both recipes pass `-nostdin -y`. Without `-nostdin`, ffmpeg reads keyboard commands from stdin. Without `-y`, ffmpeg
+asks before overwriting an existing output (an `out.mp4` from an earlier run; in ffmpeg → Node the pipe, which always
+exists), then exits or hangs. `-loglevel error` keeps it quiet except for errors.
 
 ### ffmpeg tips
 
@@ -256,8 +367,9 @@ host: `createReceiver({ create: true })`. Between two processes of yours that ma
 - A sender's success (a write callback, `'finish'`, a resolved `pipeline()`) means the OS took the bytes, not that the
   reader consumed them. If delivery matters, acknowledge it in your own protocol.
 - Whatever the pipe, a writer that crashes usually looks exactly like one that finished: the OS closes its end, and
-  the receiver gets a normal end-of-stream. That is why the ffmpeg recipes check the exit code. Only a reset
-  connection (a socket writer that aborts the connection instead of closing it) makes the receiver fail with `EPIPE`.
+  the receiver gets a normal end-of-stream. That is why the recipes that start a program check its exit code. Only a
+  reset connection (a socket writer that aborts the connection instead of closing it) makes the receiver fail with
+  `EPIPE`.
 - Errors surface once, on the stream (`'error'`, then `'close'`), where `pipeline()` sees them. A rejected `connect()`
   destroys the endpoint *without* an `'error'` event, so `await connect()` is enough to handle it.
 

@@ -1,6 +1,6 @@
 {
   "name": "@kldzj/named-pipes",
-  "description": "Stream data between Node.js and ffmpeg or any other process through named pipes, as standard Node streams: FIFOs on Linux and macOS, named pipes on Windows.",
+  "description": "Stream bytes between Node.js and another process, such as a shell command, a second Node process or ffmpeg, through a named pipe (a FIFO on Linux and macOS, a named pipe on Windows), as standard Node streams.",
   "keywords": [
     "named-pipe",
     "fifo",

@@ -381,6 +381,26 @@ export async function fsIdle(ms = 10_000): Promise<void> {
 }
 
 /**
+ * Collects what must never happen in a test: an unhandled rejection, a rejection handled too late, a warning.
+ * Returns the assertion for the end of the test.
+ */
+export function processWatch(t: TestContext): () => void {
+  const seen: string[] = [];
+  const onUnhandled = (reason: unknown): void => void seen.push(`unhandledRejection: ${String(reason)}`);
+  const onHandledLate = (): void => void seen.push('rejectionHandled: a rejection was handled late');
+  const onWarning = (warning: Error): void => void seen.push(`warning: ${warning.name}: ${warning.message}`);
+  process.on('unhandledRejection', onUnhandled);
+  process.on('rejectionHandled', onHandledLate);
+  process.on('warning', onWarning);
+  t.after(() => {
+    process.off('unhandledRejection', onUnhandled);
+    process.off('rejectionHandled', onHandledLate);
+    process.off('warning', onWarning);
+  });
+  return () => assert.deepEqual(seen, [], 'no unhandled rejection, late-handled rejection or warning');
+}
+
+/**
  * Makes the code under test see `uid()` as this process's (effective) uid, the one its trust checks use. Restored after
  * the test, or earlier with `.mock.restore()`.
  */

@@ -6,8 +6,8 @@ All notable changes to this package are documented here. The format follows
 
 ## 3.0.0 — unreleased
 
-A rewrite for correct one-way byte streams between Node.js and other processes, built for ffmpeg. The API keeps v2's
-shape; behaviour changes wherever v2 was broken. The README's "Migrating from v2" section shows what to change.
+A rewrite for correct one-way byte streams between Node.js and other processes, tested against ffmpeg. The API keeps
+v2's shape; behaviour changes wherever v2 was broken. The README's "Migrating from v2" section shows what to change.
 
 ### Breaking
 
@@ -56,7 +56,8 @@ shape; behaviour changes wherever v2 was broken. The README's "Migrating from v2
   eofGuard), so that it does not see the end-of-stream BSD FIFOs can report before any writer has opened the pipe.
   `NAMED_PIPES_EOF_GUARD=1|0` overrides it. (v2 opened FIFOs for reading and writing, so its readers never saw
   end-of-stream at all.)
-- The README has ffmpeg recipes for both directions.
+- The README has recipes for two Node processes that start in either order, for `diff` comparing two texts from
+  Node, and for ffmpeg in both directions.
 
 ### Fixed
 
