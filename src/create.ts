@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { NamedPipe, windowsPipeName } from './pipe';
-import { invalid } from './validate';
+import { checkPath } from './validate';
 
 /** Unix: a bare name (no `/`) becomes `<tmpdir>/pipe-<name>`; any other name is resolved against the working directory. */
 function unixPipePath(name: string): string {
@@ -29,7 +29,8 @@ export function windowsPipePath(name: string): string {
  * @throws TypeError for a name that is not a string or contains a NUL byte, or an invalid mode.
  */
 export function createNamedPipe(name?: string, mode?: number): NamedPipe {
-  if (name !== undefined && name !== null && typeof name !== 'string') throw invalid('The name', 'a string', name);
+  // Check before path.resolve() can remove a component containing a NUL byte.
+  if (name !== undefined && name !== '') checkPath('The name', name);
   const chosen = name || randomBytes(8).toString('hex');
   return new NamedPipe(process.platform === 'win32' ? windowsPipePath(chosen) : unixPipePath(chosen), mode);
 }

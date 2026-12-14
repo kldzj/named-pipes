@@ -11,7 +11,7 @@
     "socket",
     "ipc"
   ],
-  "version": "3.0.0-rc.2",
+  "version": "3.0.0",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
@@ -34,17 +34,18 @@
     "email": "npm@kldzj.dev",
     "url": "https://github.com/kldzj"
   },
-  "homepage": "https://github.com/kldzj/named-pipes",
+  "homepage": "https://named-pipes.kldzj.dev/",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/kldzj/named-pipes.git"
   },
   "bugs": "https://github.com/kldzj/named-pipes/issues",
+  "packageManager": "pnpm@12.29.0",
   "scripts": {
     "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json",
     "pretest": "node -e \"require('fs').rmSync('build',{recursive:true,force:true})\" && tsc -p tsconfig.test.json",
     "test": "node --test --enable-source-maps --test-concurrency=4 --test-timeout=30000 \"build/test/**/*.test.js\"",
-    "prepublishOnly": "yarn build && yarn test"
+    "prepublishOnly": "pnpm build && pnpm test"
   },
   "devDependencies": {
     "@types/node": "^22.20.7",

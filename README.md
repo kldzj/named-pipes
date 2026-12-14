@@ -28,7 +28,12 @@ Node.js 22 or later · no dependencies · TypeScript types included · Linux, ma
 
 ```sh
 npm install @kldzj/named-pipes
+pnpm add @kldzj/named-pipes
+yarn add @kldzj/named-pipes
+bun add @kldzj/named-pipes
 ```
+
+For TypeScript, install `@types/node`. With TypeScript 7, include `"node"` in `compilerOptions.types` in your `tsconfig.json`.
 
 ## Quick start
 
@@ -331,7 +336,7 @@ emits `'open'` and its `state` becomes `'open'`. What "attaches" means:
 | Sender | the reader opened the FIFO or connected; a hosting sender waits a moment to tell a reader from a [probe](#hosting-a-named-pipe-or-unix-socket) |
 | Receiver, FIFO | the first byte, or end-of-stream, arrived: a FIFO reader cannot see a writer that has opened the pipe but not written yet |
 | Receiver hosting a pipe server or socket | the first byte arrived (a connection that leaves without sending anything is ignored as a [probe](#hosting-a-named-pipe-or-unix-socket)) |
-| Receiver joining a pipe server or socket | it connected (before `connect()` resolves; `'open'` is [sticky](#events)) |
+| Receiver joining a pipe server or socket | it connected (before `await connect()` resumes, and `'open'` is [sticky](#events)) |
 
 An endpoint waiting for its peer keeps the process alive, as an open server would. Nothing times out unless you ask
 for it: there is no default timeout, because ffmpeg may open its later inputs long after the first. Bound the wait with
@@ -370,8 +375,10 @@ host: `createReceiver({ create: true })`. Between two processes of yours that ma
   the receiver gets a normal end-of-stream. That is why the recipes that start a program check its exit code. Only a
   reset connection (a socket writer that aborts the connection instead of closing it) makes the receiver fail with
   `EPIPE`.
-- Errors surface once, on the stream (`'error'`, then `'close'`), where `pipeline()` sees them. A rejected `connect()`
-  destroys the endpoint *without* an `'error'` event, so `await connect()` is enough to handle it.
+- A connection failure rejects `connect()` and destroys the endpoint. The stream doesn't emit the same error.
+  Once connected, errors surface on the stream (`'error'`, then `'close'`), where `pipeline()` sees them.
+  If you call `destroy(err)` while connecting, the stream emits your `err` and `connect()` rejects with
+  `ERR_STREAM_DESTROYED`.
 
 ### Cleanup
 
@@ -438,12 +445,13 @@ The writing end. Write to it, `end()` it, or use it as the last stream of a `pip
 
 - `connect(): Promise<this>`: creates or joins the pipe (see `create`) and resolves once a reader can open it, without
   waiting for one. Returns the same promise on every call. If it rejects (`EEXIST`, `ENOENT`, `ETIMEDOUT`,
-  `ABORT_ERR`, …), the sender is destroyed without an `'error'` event.
-- `state: State`, `isConnected(): boolean`: `isConnected()` is true from `connect()` resolving until the sender closes
-  (state `'waiting'` or `'open'`).
+  `ABORT_ERR`, …), the sender is destroyed without emitting that error on the stream.
+- `state: State`, `isConnected(): boolean`: `isConnected()` is true in the `'waiting'` and `'open'` states, including
+  inside a `'connected'` listener.
 - `getPipe(): NamedPipe`.
-- `destroy(err?)`: the stream's own. Synchronous; discards buffered data; removes a pipe the sender created. Pass an
-  error to make `pipeline()` and `finished()` reject; a plain `destroy()` before `'finish'` makes them reject too.
+- `destroy(err?)` discards buffered data and removes a pipe the sender created. To cancel a transfer and make
+  `pipeline()` and `finished()` reject, pass an error. With an empty source, a plain `destroy()` after `end()` can
+  let both resolve even before the sender emits `'finish'`.
 - `new Sender(pipe: NamedPipe, opts?: EndpointOptions)`: also possible; prefer `pipe.createSender()`.
 
 ### `class Receiver extends Readable`
@@ -452,8 +460,9 @@ The reading end. Read it with `for await`, `on('data')`, `pipe()` or as the firs
 produces `Buffer`s; call `setEncoding('utf8')` for text (characters split across reads arrive intact).
 
 - `connect(): Promise<this>`: creates or joins the pipe and resolves once a writer can open it, without waiting for
-  one. Same rules as the sender's. A `pipeline()` that was already started with a receiver whose `connect()` rejects
-  fails with `ERR_STREAM_PREMATURE_CLOSE`; the actual cause is what `connect()` rejected with.
+  one. Same rules as the sender's. If `connect()` rejects and the receiver closes without a stream error, a
+  `pipeline()` already reading from it fails with `ERR_STREAM_PREMATURE_CLOSE`. Check the rejection from `connect()`
+  for the cause. If you call `destroy(err)`, the pipeline receives `err`.
 - `state`, `isConnected()`, `getPipe()`, `destroy(err?)`, `new Receiver(pipe, opts?)`: as for the sender.
 
 ### `EndpointOptions`
@@ -478,13 +487,16 @@ Besides the standard stream events (`'drain'`, `'finish'`, `'error'`, `'close'` 
 
 | Event | On | When |
 |---|---|---|
-| `'connected'` | Sender | `connect()` resolved |
-| `'connect'` | Receiver | `connect()` resolved |
+| `'connected'` | Sender | the pipe is ready, just before `connect()` resolves |
+| `'connect'` | Receiver | the pipe is ready, just before `connect()` resolves |
 | `'open'` | both | the other side attached ([what that means](#connect-and-open)) |
 
 These three are *sticky*: a listener added after the event, while the endpoint is still connected (`'open'`: still
 open), is called once on the next tick. So `await endpoint.connect()` followed by `endpoint.once('open', …)` never
 misses it. The names `'connected'` and `'connect'` are kept from v2.
+
+Aborting during the original `'connected'` or `'connect'` event, or in a microtask queued directly by that listener,
+rejects `connect()`. Aborting from `'open'` or a replayed event emits a stream `'error'` instead.
 
 ### `State`
 
@@ -665,13 +677,13 @@ differently:
 
 | v2 | v3 |
 |---|---|
-| `sender.connect()` silently reused anything at the path | `EEXIST`; use a unique name or `create: 'auto'` |
+| `sender.connect()` silently reused anything at the path | `EEXIST` for FIFOs, `EADDRINUSE` for Windows named pipes and Unix sockets. Use a unique name or `create: 'auto'`. |
 | a receiver could only join an existing pipe | `createReceiver({ create: true })` hosts the pipe (needed for ffmpeg → Node) |
 | every `destroy()` or stream end deleted whatever was at the path | only the endpoint that created a FIFO removes it, and only that FIFO; `end()` means end-of-stream |
 | `destroy(): Promise` | `destroy()` is the stream's, synchronous (`await` on it still compiles); `await pipe.destroy()` waits for cleanup |
 | several receivers; Windows broadcast to all | one reader per session |
 | no end-of-stream, no `EPIPE`; writes "succeeded" with no reader | `'end'`; `EPIPE` errors; writes are buffered until a reader attaches |
-| `'connected'` fired 10 ms after `connect()` and could be missed | it fires when `connect()` resolves and is sticky; the new `'open'` means the peer attached |
+| `'connected'` fired 10 ms after `connect()` and could be missed | it fires just before `connect()` resolves and is sticky. The new `'open'` means the peer attached |
 | `DEBUG=named-pipe:*`; dependencies `debug`, `tiny-typed-emitter`, `@kldzj/which` | `NODE_DEBUG=named-pipes`; no dependencies |
 | Node 14 or later | Node 22 or later |
 
@@ -690,8 +702,8 @@ Also:
 - On Windows, `pipe.exists()` really checks; in v2 it always returned `true`.
 - Removed: `getSocket()`, the `'timeout'` event (it never fired), and the exports `getDebugLogger`, `Debugger`,
   `internal`, `FIFOSenderWritable` and `SocketSenderWritable`.
-- Only the package root can be imported: deep imports such as `@kldzj/named-pipes/dist/…` fail with
-  `ERR_PACKAGE_PATH_NOT_EXPORTED`.
+- You can import `@kldzj/named-pipes` and `@kldzj/named-pipes/package.json`. Deep imports such as
+  `@kldzj/named-pipes/dist/…` fail with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
 The changes are listed in full in the [changelog](CHANGELOG.md).
 

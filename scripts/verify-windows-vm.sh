@@ -5,7 +5,7 @@
 # Usage: scripts/verify-windows-vm.sh [TEST_GLOB ...]
 #   TEST_GLOB defaults to "build/test/**/*.test.js" (paths relative to the repository root).
 #
-# Builds the tests on the host (`yarn pretest`), starts the VM if it is shut off, waits for SSH, replaces the guest's
+# Builds the tests on the host (`pnpm pretest`), starts the VM if it is shut off, waits for SSH, replaces the guest's
 # copy of build/ and package.json in NP_VM_WORKDIR, and runs `node --test` there with each Node.js version. A VM this
 # script started is shut down again when it exits, whatever happened (never forced off); a VM that was already running
 # is left running. Snapshots are never touched. The guest needs an OpenSSH server whose default shell is cmd.exe; it
@@ -63,7 +63,7 @@ for glob in "${globs[@]}"; do
   case $glob in *[\"%\&\|\<\>^]*) die "test globs must not contain any of: \" % & | < > ^ ($glob)" ;; esac
 done
 
-for tool in virsh ssh scp yarn; do command -v "$tool" >/dev/null || die "$tool is not installed"; done
+for tool in virsh ssh scp pnpm; do command -v "$tool" >/dev/null || die "$tool is not installed"; done
 if [ -n "$log_dir" ]; then mkdir -p "$log_dir" || die "cannot create $log_dir"; fi
 
 # A busy Windows guest can take well over 10 s to answer a new connection (sshd starts a process for each one).
@@ -127,8 +127,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-echo "== building the tests on the host (yarn pretest)"
-yarn --silent pretest || die "the build failed"
+echo "== building the tests on the host (pnpm pretest)"
+pnpm --reporter=silent run pretest || die "the build failed"
 
 case $(state) in
   "shut off")

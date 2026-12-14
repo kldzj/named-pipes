@@ -645,6 +645,18 @@ for (const kind of ['fifo', 'socket'] as const) {
       if (!isWindows) assert.equal(onDisk(pipe.path), false, 'the host removed its pipe');
     });
 
+    test("aborting in 'connected' fails a buffered write with the connection error", async (t) => {
+      const ac = new AbortController();
+      const s = sender(t, kind, pipeFor(t, kind), { signal: ac.signal });
+      const closed = closeOf(s);
+      const write = new Promise<unknown>((resolve) => s.write('buffered', resolve));
+      s.once('connected', () => ac.abort());
+      const failure = await s.connect().catch((err: unknown) => err);
+      assert.ok(isCode('ABORT_ERR')(failure));
+      assert.equal(await withTimeout(write, SLOW, 'the buffered write'), failure);
+      await withTimeout(closed, SLOW, "'close'");
+    });
+
     test('connect twice returns the same promise; one fd/handle', async (t) => {
       const pipe = pipeFor(t, kind);
       const s = sender(t, kind, pipe);
@@ -757,6 +769,19 @@ for (const kind of ['fifo', 'socket'] as const) {
         assert.deepEqual(unhandled, []);
       });
     }
+
+    test('destroy(error) rejects pipeline() and finished() even for an empty source waiting for a reader', async (t) => {
+      const s = sender(t, kind, pipeFor(t, kind));
+      await withTimeout(s.connect(), SLOW, 'connect');
+      const failure = new Error('cancelled');
+      const done = new Promise<unknown>((resolve) => finished(s, (err) => resolve(err)));
+      const piped = pipeline([], s).catch((err: unknown) => err);
+      await waitFor('the empty source to end', () => s.writableEnded);
+      assert.equal(s.writableFinished, false);
+      s.destroy(failure);
+      assert.equal(await withTimeout(done, SLOW, 'finished()'), failure);
+      assert.equal(await withTimeout(piped, SLOW, 'pipeline()'), failure);
+    });
 
     test('pipeline into a sender destroyed while it waits for a reader rejects; nothing counts as delivered', async (t) => {
       const pipe = pipeFor(t, kind);

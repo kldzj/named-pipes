@@ -7,7 +7,7 @@ import { makeSticky } from '../src/endpoint';
 import type { NamedPipe } from '../src/pipe';
 import { Receiver } from '../src/receiver';
 import { Sender } from '../src/sender';
-import { SLOW, closeOf, pipeFor, turns, withTimeout } from './helpers';
+import { SLOW, closeOf, isCode, pipeFor, turns, withTimeout } from './helpers';
 
 /** Lets every pending process.nextTick (and the promise jobs after it) run. */
 const ticks = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -160,14 +160,29 @@ for (const role of ['Sender', 'Receiver'] as const) {
   const legacy = role === 'Sender' ? 'connected' : 'connect';
 
   describe(`'open' is sticky: socket-join ${role}`, () => {
-    function join(t: TestContext, pipe: NamedPipe): Sender | Receiver {
-      const opts = { transport: 'socket', create: false } as const;
+    function join(t: TestContext, pipe: NamedPipe, signal?: AbortSignal): Sender | Receiver {
+      const opts = { transport: 'socket', create: false, signal } as const;
       const ep = role === 'Sender' ? new Sender(pipe, opts) : new Receiver(pipe, opts);
       t.after(() => ep.destroy());
       return ep;
     }
 
-    test("'open' fired before connect() resolved; once(endpoint, 'open') after await connect() still resolves", async (t) => {
+    test("aborting in 'open' emits one stream error and leaves connect() fulfilled", async (t) => {
+      const pipe = pipeFor(t, 'socket');
+      await rawServer(t, pipe.path);
+      const ac = new AbortController();
+      const ep = join(t, pipe, ac.signal);
+      const errors: Error[] = [];
+      ep.on('error', (err) => errors.push(err));
+      const closed = closeOf(ep);
+      ep.once('open', () => ac.abort());
+      assert.equal(await withTimeout<unknown>(ep.connect(), SLOW, 'connect'), ep);
+      await withTimeout(closed, SLOW, "'close'");
+      assert.equal(errors.length, 1);
+      assert.ok(isCode('ABORT_ERR')(errors[0]));
+    });
+
+    test("'open' fired before await connect() resumed; once(endpoint, 'open') still resolves", async (t) => {
       const pipe = pipeFor(t, 'socket');
       await rawServer(t, pipe.path);
       const ep = join(t, pipe);
@@ -175,7 +190,7 @@ for (const role of ['Sender', 'Receiver'] as const) {
       ep.on('open', () => early++);
       await withTimeout<unknown>(ep.connect(), SLOW, 'connect');
       assert.equal(ep.state, 'open', 'a joined socket has its peer by the time connect() resolves');
-      assert.equal(early, 1, "'open' was emitted before connect() resolved");
+      assert.equal(early, 1, "'open' was emitted before await connect() resumed");
       let late = 0;
       ep.on('open', () => late++);
       assert.equal(late, 0, 'not synchronously');

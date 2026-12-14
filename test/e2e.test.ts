@@ -249,7 +249,7 @@ for (const kind of ['fifo', 'socket'] as const) {
           process.exitCode = 1;
         });
         `,
-        { timeout: 25_000 }, // below the 30 s per-test timeout of `yarn test`, so a hung child never outlives its test
+        { timeout: 25_000 }, // below the 30 s per-test timeout of `pnpm test`, so a hung child never outlives its test
       );
       const data = randomBytes(4 * MiB);
       sender.end(data);

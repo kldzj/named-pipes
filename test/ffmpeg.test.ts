@@ -53,7 +53,7 @@ const kinds: Kind[] = isWindows ? ['socket'] : ['fifo', 'socket'];
 
 /** A hung ffmpeg is killed after this long, so the test fails instead of hanging the runner. */
 const KILL_AFTER = 60_000;
-/** Above KILL_AFTER (and above `yarn test`'s 30 s default), so a hung ffmpeg is reported as such. */
+/** Above KILL_AFTER (and above `pnpm test`'s 30 s default), so a hung ffmpeg is reported as such. */
 const TEST = { timeout: 90_000 };
 
 /** One rgb24 frame of 64×48 pixels. */

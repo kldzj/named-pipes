@@ -213,7 +213,7 @@ export class EndpointCore {
   readonly #connected = deferred();
   /** The owner's answer when its openTimeout fires once connected; see the constructor. */
   readonly #readerPresent: (() => boolean) | undefined;
-  #connecting: Promise<void> | undefined;
+  #connectResolved = false;
   #timer: NodeJS.Timeout | undefined;
   /** Why the endpoint closes: what a pending `connect()` rejects with. */
   #failure: NamedPipeError | undefined;
@@ -255,10 +255,15 @@ export class EndpointCore {
     this.#open = makeSticky(owner, 'open', () => this.state === 'open');
   }
 
-  /** Idempotent: the same promise every time. Resolves once the peer can open the pipe; never waits for it. */
-  connect(): Promise<void> {
-    this.#connecting ??= this.#connect();
-    return this.#connecting;
+  /** The owner keeps this promise and starts looking for its peer in `ready`. */
+  connect<T>(ready: () => T): Promise<T> {
+    return this.#prepare().then(() => {
+      // The legacy event sees 'waiting', but its listeners or their microtasks can still abort connect().
+      if (this.#isClosed()) throw this.#failure ?? destroyedError(this.#path);
+      this.#connectResolved = true;
+      this.#connected.resolve();
+      return ready();
+    });
   }
 
   /** Resolves when `connect()` has resolved; rejects when the endpoint closes first. */
@@ -331,7 +336,7 @@ export class EndpointCore {
     else void settling.then(() => callUser(done));
   }
 
-  async #connect(): Promise<void> {
+  async #prepare(): Promise<void> {
     try {
       if (this.#isClosed()) throw this.#failure ?? destroyedError(this.#path);
       const signal = this.#userSignal;
@@ -354,10 +359,7 @@ export class EndpointCore {
       if (this.#isClosed()) throw this.#failure ?? destroyedError(this.#path);
       this.state = 'waiting';
       debug('%s: waiting for the peer', this.#label);
-      this.#connected.resolve();
       callUser(() => this.#sticky.fire());
-      // a legacy-event listener may have destroyed the endpoint
-      if (this.#isClosed()) throw this.#failure ?? destroyedError(this.#path);
     } catch (err) {
       const out = this.#failure ?? err;
       // kept as the reason: what operations still pending on the owner fail with (no 'error' event)
@@ -387,9 +389,9 @@ export class EndpointCore {
     if (this.#isClosed()) return;
     debug('%s: %s', this.#label, err.message);
     this.#failure = err;
-    // A pending connect() rejects with `err` (its catch rethrows #failure); a resolved one leaves it to the stream.
-    if (this.state === 'connecting') this.#owner.destroy();
-    else this.#owner.destroy(err);
+    // Only the stream reports errors after connect() resolves. Until then the promise reports #failure.
+    if (this.#connectResolved) this.#owner.destroy(err);
+    else this.#owner.destroy();
   }
 
   #clearTimer(): void {

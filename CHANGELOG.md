@@ -4,7 +4,31 @@ All notable changes to this package are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the package uses
 [Semantic Versioning](https://semver.org/).
 
-## 3.0.0 — unreleased
+## 3.0.0 — 2026-12-15
+
+Send bytes between Node.js and another process through a FIFO on Linux or macOS, or a named pipe on Windows.
+The sender is a `Writable` and the receiver is a `Readable`. Both work with `pipeline()` and backpressure.
+
+### Upgrading from v2
+
+- Requires Node.js 22 or later. Each session has one writer and one reader. A sender no longer broadcasts to
+  multiple receivers on Windows.
+- By default a sender creates the pipe and fails if the name is taken. Use `create: 'auto'` on both ends to
+  let either process start first.
+- Call `sender.end()` to signal end-of-stream. Each endpoint's `destroy()` is synchronous. Use
+  `await pipe.destroy()` to wait for cleanup.
+
+See [Migrating from v2](https://github.com/kldzj/named-pipes/blob/v3.0.0/README.md#migrating-from-v2) for the
+other changes, including FIFO permissions, events and removed exports.
+
+### Fixed since 3.0.0-rc.2
+
+- Aborting in a sender's `'connected'` or a receiver's `'connect'` listener rejects the pending `connect()` with
+  `ABORT_ERR` without also emitting a stream error. This also covers a microtask queued by the listener.
+- `createNamedPipe(null)` now throws a `TypeError` as documented. For a random path, omit the name or pass `''`.
+  Names containing a NUL byte also throw if `..` would remove the affected part of the path.
+
+## 3.0.0-rc.2 — 2026-12-11
 
 A rewrite for correct one-way byte streams between Node.js and other processes, tested against ffmpeg. The API keeps
 v2's shape; behaviour changes wherever v2 was broken. The README's "Migrating from v2" section shows what to change.

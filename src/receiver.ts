@@ -10,11 +10,11 @@ import type { NamedPipe } from './pipe';
  * `highWaterMark`, then stops reading and the pipe itself holds the writer back, so nothing is lost. The writer closing
  * gives `'end'`, then `'close'`. Errors surface once, as the stream's `'error'` (then `'close'`).
  *
- * Events besides the stream's own: `'connect'` when `connect()` resolves (sticky: a listener added later is still
+ * Events besides the stream's own: `'connect'` just before `connect()` resolves (sticky: a listener added later is still
  * called, on the next tick) and `'open'` when the writer is first seen, before any data or EOF is delivered: a FIFO
  * reader sees its writer only by its first byte (or its EOF), a socket host by the first byte (a connection that leaves
- * before sending anything was a probe), a joining socket when it connects (already before `connect()` resolves to the
- * caller). `'open'` is sticky too, while the state is `open`.
+ * before sending anything was a probe), a joining socket when it connects (before `await connect()` resumes).
+ * `'open'` is sticky too, while the state is `open`.
  */
 export class Receiver extends Readable {
   readonly #pipe: NamedPipe;
@@ -39,10 +39,10 @@ export class Receiver extends Readable {
   /**
    * Creates (or joins) the pipe. Resolves with this receiver once a writer can open it, without waiting for one; the
    * same promise on every call. Rejects `ENOENT`, `EEXIST`, `ABORT_ERR`, `ETIMEDOUT`, `ERR_STREAM_DESTROYED`, ..., and
-   * then the receiver is destroyed without an `'error'` event.
+   * then the receiver is destroyed without emitting that error on the stream.
    */
   connect(): Promise<this> {
-    this.#connecting ??= this.#core.connect().then(() => {
+    this.#connecting ??= this.#core.connect(() => {
       // from now on the peer is read, even before anyone reads the receiver: early data is buffered, not lost
       this.#attach();
       return this;
@@ -50,7 +50,7 @@ export class Receiver extends Readable {
     return this.#connecting;
   }
 
-  /** True from `connect()` resolving until the receiver closes (state `waiting` or `open`). */
+  /** True in state `waiting` or `open`, including in a `'connect'` listener. */
   isConnected(): boolean {
     return this.#core.isConnected();
   }

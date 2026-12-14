@@ -4,7 +4,7 @@
 # Usage: scripts/verify-docker.sh [TEST_GLOB ...]
 #   TEST_GLOB defaults to "build/test/**/*.test.js" (paths relative to the repository root).
 #
-# Builds the tests on the host (`yarn pretest`), then runs them in one container at a time, each started with --rm,
+# Builds the tests on the host (`pnpm pretest`), then runs them in one container at a time, each started with --rm,
 # --init (so the test runner's child processes are reaped), a memory and CPU cap and no network. The repository is
 # mounted read-only; the container copies build/ and package.json into a private directory and runs `node --test`
 # there. ffmpeg is not in the default images, so the ffmpeg end-to-end tests skip themselves with a visible reason.
@@ -45,8 +45,8 @@ command -v docker >/dev/null || die "docker is not installed"
 [ -n "$images$root_images" ] || die "NP_DOCKER_IMAGES and NP_DOCKER_ROOT_IMAGES are both empty"
 if [ -n "$log_dir" ]; then mkdir -p "$log_dir" || die "cannot create $log_dir"; fi
 
-echo "== building the tests on the host (yarn pretest)"
-yarn --silent pretest || die "the build failed"
+echo "== building the tests on the host (pnpm pretest)"
+pnpm --reporter=silent run pretest || die "the build failed"
 
 # The container's command: copy the build into the user's home (the mount is read-only) and run the globs there.
 # The globs reach it as positional parameters, so they are never re-parsed by a shell.

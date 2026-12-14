@@ -140,11 +140,12 @@ describe('createNamedPipe: path rules', () => {
   });
 
   test('invalid names: a non-string or a NUL byte throws a TypeError', () => {
-    for (const bad of [42, {}, ['p'], true]) {
+    for (const bad of [null, 42, {}, ['p'], true]) {
       assert.throws(() => createNamedPipe(bad as unknown as string), TypeError, `name ${String(bad)}`);
     }
     assert.throws(() => createNamedPipe('a\0b'), TypeError);
     assert.throws(() => createNamedPipe('dir/a\0b'), TypeError);
+    assert.throws(() => createNamedPipe('a\0b/../pipe'), TypeError);
   });
 });
 
@@ -463,6 +464,35 @@ describe('NamedPipe', () => {
       assert.deepEqual(refused, [], 'rounds whose path could not be hosted again at once');
       assert.equal(pipe.exists(), false);
     });
+  }
+
+  for (const transport of kinds) {
+    for (const event of ['connected', 'connect'] as const) {
+      for (const queued of [false, true]) {
+        const when = queued ? 'in a microtask from' : 'inside';
+        test(`aborting ${when} the '${event}' listener (${transport}) rejects connect() without a stream error`, async (t) => {
+          const pipe = pipeFor(t, transport);
+          t.after(() => pipe.destroy());
+          const ac = new AbortController();
+          const opts = { transport, create: true, signal: ac.signal };
+          const ep = event === 'connected' ? pipe.createSender(opts) : pipe.createReceiver(opts);
+          const errors: Error[] = [];
+          ep.on('error', (err) => errors.push(err));
+          const closed = closeOf(ep);
+          ep.once(event, () => {
+            if (queued) queueMicrotask(() => ac.abort());
+            else ac.abort();
+          });
+          const connecting = ep.connect();
+          assert.equal(ep.connect(), connecting);
+          await assert.rejects(withTimeout<unknown>(connecting, SLOW, 'connect()'), isCode('ABORT_ERR'));
+          await withTimeout(closed, SLOW, "'close'");
+          assert.deepEqual(errors, []);
+          assert.equal(ep.state, 'closed');
+          assert.equal(pipe.exists(), false);
+        });
+      }
+    }
   }
 
   // connect() rejects as soon as it is destroyed, aborted or timed out while its mkfifo is still running; that

@@ -89,7 +89,7 @@ function endPeer(peer: Duplex): Promise<void> {
  * gives the reader EOF; a reader that leaves makes the next write fail `EPIPE`. Errors surface once, as the stream's
  * `'error'` (then `'close'`).
  *
- * Events besides the stream's own: `'connected'` when `connect()` resolves (sticky: a listener added later is still
+ * Events besides the stream's own: `'connected'` just before `connect()` resolves (sticky: a listener added later is still
  * called, on the next tick) and `'open'` when the reader attaches (sticky too, while the state is `open`).
  */
 export class Sender extends Writable {
@@ -144,10 +144,10 @@ export class Sender extends Writable {
   /**
    * Creates (or joins) the pipe. Resolves with this sender once a reader can open it, without waiting for one;
    * the same promise on every call. Rejects `EEXIST`, `ENOENT`, `ABORT_ERR`, `ETIMEDOUT`, `ERR_STREAM_DESTROYED`, ...,
-   * and then the sender is destroyed without an `'error'` event.
+   * and then the sender is destroyed without emitting that error on the stream.
    */
   connect(): Promise<this> {
-    this.#connecting ??= this.#core.connect().then(() => {
+    this.#connecting ??= this.#core.connect(() => {
       // the attach loop: take the reader even if nothing is written, so 'open' fires when it attaches
       this.#attach();
       return this;
@@ -155,7 +155,7 @@ export class Sender extends Writable {
     return this.#connecting;
   }
 
-  /** True from `connect()` resolving until the sender closes (state `waiting` or `open`). */
+  /** True in state `waiting` or `open`, including in a `'connected'` listener. */
   isConnected(): boolean {
     return this.#core.isConnected();
   }
@@ -204,8 +204,8 @@ export class Sender extends Writable {
    * Settles a pending `_write`/`_final` callback that failed. Once the sender is destroyed, an operation still pending
    * did not complete, so it fails: with the destroy error, else why the sender closed (the error `connect()` rejected
    * with, or `ERR_STREAM_DESTROYED` after a plain `destroy()`). Node keeps that as the stream's `errored` without
-   * emitting `'error'` (a rejected `connect()` must not emit one), so `pipeline()`/`finished()` reject. Reporting
-   * success here would let them count "ended, nothing left buffered" as finished: a delivery that never happened.
+   * emitting `'error'` (a rejected `connect()` must not emit one). Reporting success here could count a delivery
+   * that never happened. For an empty source Node can already consider the stream finished by the time we get here.
    */
   #failed(cb: Callback, err: unknown): void {
     if (this.destroyed) cb(this.errored ?? this.#core.reason ?? destroyedError(this.#pipe.path));
