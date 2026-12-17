@@ -33,7 +33,8 @@ yarn add @kldzj/named-pipes
 bun add @kldzj/named-pipes
 ```
 
-For TypeScript, install `@types/node`. With TypeScript 7, include `"node"` in `compilerOptions.types` in your `tsconfig.json`.
+For TypeScript, install `@types/node`. With TypeScript 6.0 or later, include `"node"` in `compilerOptions.types` in your
+`tsconfig.json`.
 
 ## Quick start
 
@@ -677,7 +678,7 @@ differently:
 
 | v2 | v3 |
 |---|---|
-| `sender.connect()` silently reused anything at the path | `EEXIST` for FIFOs, `EADDRINUSE` for Windows named pipes and Unix sockets. Use a unique name or `create: 'auto'`. |
+| `sender.connect()` silently reused an existing FIFO | `EEXIST` for FIFOs, `EADDRINUSE` for Windows named pipes and Unix sockets. Use a unique name or `create: 'auto'`. |
 | a receiver could only join an existing pipe | `createReceiver({ create: true })` hosts the pipe (needed for ffmpeg → Node) |
 | every `destroy()` or stream end deleted whatever was at the path | only the endpoint that created a FIFO removes it, and only that FIFO; `end()` means end-of-stream |
 | `destroy(): Promise` | `destroy()` is the stream's, synchronous (`await` on it still compiles); `await pipe.destroy()` waits for cleanup |
@@ -689,6 +690,8 @@ differently:
 
 Also:
 
+- `createNamedPipe(null)` throws a `TypeError`. v2 treated `null` like no name and picked a random one, which you still
+  get by omitting the name or passing `''`.
 - `pipe.createSender()` and `pipe.createReceiver()` return a `Sender` or `Receiver`, so `instanceof FIFOSender` (and the
   other v2 classes) is now false for them. The v2 class names still exist, as deprecated aliases (see
   [Deprecated](#deprecated)).

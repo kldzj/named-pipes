@@ -341,8 +341,8 @@ function multisetDiff(before: string[], after: string[]): { added: string[]; rem
  * Lets handles closed just before leave process.getActiveResourcesInfo(): a handle stays listed until its close
  * callback has run. Measured for a pipe server, a client and the connection it accepted, destroyed idle, mid-transfer
  * or after an end(): gone within 3 turns of the event loop on Linux (Unix sockets) and on Windows 10 (named pipes,
- * whose cancelled reads complete through the I/O completion port first). Two turns, as before, were too few on
- * Windows. 5 leaves a margin; a handle or timer that is still there then is a leak. First, the ends of FIFOs removed
+ * whose cancelled reads complete through the I/O completion port first). Two turns are too few on Windows.
+ * 5 leaves a margin; a handle or timer that is still there then is a leak. First, the ends of FIFOs removed
  * before their peer came, which stay open a moment on purpose, are let close.
  */
 const settle = async (): Promise<void> => {
